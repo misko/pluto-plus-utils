@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from flash_fakes import FlashMemoryTransport, decision
+from flash_fakes import FlashMemoryTransport, decision, fit_bytes
 
 import pluto_plus.bootstrap_firmware as bootstrap
 from pluto_plus.firmware import (
@@ -2257,6 +2257,261 @@ class FakeLanSshTransport:
         if command.startswith("head -c "):
             return f"{self.plan.fit_sha256}  -\n"
         return ""
+
+
+class SameTagLanTransport(FakeLanSshTransport):
+    """Emulate separate source and destination layouts, reporting the bytes of the mock NOR."""
+
+    def run(self, command: str, *, stdin: bytes | None = None, timeout_s: float = 15) -> str:
+        reply = super().run(command, stdin=stdin, timeout_s=timeout_s)
+        if stdin != bootstrap._REMOTE_RECONCILE_SCRIPT:
+            return reply
+        requested_bytes = int(command.rsplit(" ", 1)[1])
+        actual_fit = self.memory.read(0x200000, requested_bytes)
+        facts = dict(line.split("\t")[1:] for line in reply.splitlines())
+        facts["fit_sha256"] = hashlib.sha256(actual_fit).hexdigest()
+        if "update" not in self.memory.events:
+            facts.update(
+                tx_hardwaregain_db="-89.75",
+                tx_lo_powerdown="1",
+                tx_scan_enable="0,0",
+                tx_dds_raw="0,0,0,0",
+                tx_dds_scale="0,0,0,0",
+            )
+        return "".join(f"PPU\t{key}\t{value}\n" for key, value in facts.items())
+
+
+@pytest.fixture
+def same_tag_transition(lan_planned, monkeypatch):
+    original, _, image = lan_planned
+    current = bootstrap.STANDALONE_FLASH_PROFILES[original.mutation_profile_id]
+    installed = fit_bytes(128)
+    source = bootstrap.SameVersionSourceFit(hashlib.sha256(installed).hexdigest(), len(installed))
+    profile = replace(
+        current,
+        source_iio_layout=bootstrap.SINGLE_RX_TX_CAPABLE_LAYOUT,
+        same_version_source_fit=source,
+        allowed_before_firmwares=(original.expected_firmware,),
+    )
+    monkeypatch.setitem(bootstrap.STANDALONE_FLASH_PROFILES, original.mutation_profile_id, profile)
+    facts = {
+        **_lan_iio_facts(serial=original.target_serial),
+        "fw_version": original.expected_firmware,
+        "iio,buffer-metadata": "3",
+        "device_names": ("ad9361-phy", "cf-ad9361-lpc", "cf-ad9361-dds-core-lpc", "tandem-agc"),
+        "cf-ad9361-lpc,scan_channels": ("voltage0", "voltage1"),
+    }
+    monkeypatch.setattr(bootstrap, "_inspect_iio_context", lambda host: facts.copy())
+    monkeypatch.setattr(bootstrap, "mute_returned_radio_lan", lambda host, serial: None)
+    monkeypatch.setattr(bootstrap, "_wait_for_lan_iio_state", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "_attest_lan_return_when_ready",
+        lambda *args, **kwargs: (original.target_serial, original.expected_firmware, "ad9361"),
+    )
+
+    def prepare(transport=None):
+        return bootstrap.prepare_lan_flash_plan(
+            image,
+            serial=original.target_serial,
+            host=original.host,
+            mutation_profile_id=original.mutation_profile_id,
+            flash_transport=transport,
+        )
+
+    preview, _ = prepare()
+    ssh = SameTagLanTransport(preview)
+    ssh.memory = FlashMemoryTransport(original.target_serial, installed)
+    ssh.memory.staged_fit = _fit()
+    return SimpleNamespace(prepare=prepare, profile=profile, ssh=ssh, facts=facts, source=source)
+
+
+def test_same_tag_read_only_preview_requires_ssh_before_execution(same_tag_transition, tmp_path):
+    trial = same_tag_transition
+    plan, frm = trial.prepare()
+    assert plan.flash_safety is None and plan.same_version_source_fit == trial.source
+    with pytest.raises(bootstrap.BootstrapFirmwareError, match="SSH-attested"):
+        bootstrap.execute_lan_flash_plan(
+            plan,
+            frm,
+            confirmation=plan.confirmation_phrase,
+            receipt_directory=tmp_path / "receipts",
+            transport=trial.ssh,
+            host_key_rotator=lambda: pytest.fail("no rotation"),
+        )
+    assert trial.ssh.calls == [] and not (tmp_path / "receipts").exists()
+
+
+def test_same_tag_cli_preview_serializes_source_fit_and_both_layouts(
+    same_tag_transition, tmp_path, monkeypatch
+):
+    from typer.testing import CliRunner
+
+    from pluto_plus.cli import app
+
+    trial = same_tag_transition
+    preview, _ = trial.prepare()
+    monkeypatch.setattr(
+        bootstrap,
+        "BoundSshBootstrapTransport",
+        lambda **kwargs: pytest.fail("preview opened an SSH transport"),
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "firmware",
+            "flash-lan",
+            preview.image_path,
+            "--host",
+            preview.host,
+            "--serial",
+            preview.target_serial,
+            "--profile",
+            preview.mutation_profile_id,
+            "--ssh-known-hosts-file",
+            str(tmp_path / "unused_known_hosts"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    inspected = json.loads(result.output)
+    assert not inspected["will_write"] and not inspected["executable"]
+    assert inspected["plan"]["flash_safety"] is None
+    assert inspected["plan"]["same_version_source_fit"] == asdict(trial.source)
+    assert inspected["plan"]["source_iio_layout"] == bootstrap.SINGLE_RX_TX_CAPABLE_LAYOUT.layout_id
+    assert inspected["plan"]["return_iio_layout"] == bootstrap.PAIRED_RX_TX_CAPABLE_LAYOUT.layout_id
+
+
+def test_published_same_tag_v065_profile_pins_distinct_source_and_destination():
+    profile = bootstrap.STANDALONE_FLASH_PROFILES["wideband-v065-1r1t-to-2r2t"]
+    assert profile.same_version_source_fit == bootstrap.SameVersionSourceFit(
+        "9e76e90de7ef50c07663677f438334dea8dd554088e31d435c2b8eeed991c13b", 12_817_335
+    )
+    assert (profile.policy.fit_body_sha256, profile.policy.fit_body_size) == (
+        "c7797b1c1b24c95e6f74c9191c60b3e99d3f14392735884360c60305c066e118",
+        12_817_083,
+    )
+    assert (
+        profile.policy.asset_sha256
+        == "0fb9b51813a2a7273604ee7a13efcfce85e673165f67b8b003b73d45574888cc"
+    )
+    assert profile.allowed_before_firmwares == (profile.policy.device_firmware,)
+    assert profile.source_iio_layout is bootstrap.SINGLE_RX_TX_CAPABLE_LAYOUT
+    assert profile.return_iio_layout is bootstrap.PAIRED_RX_TX_CAPABLE_LAYOUT
+
+
+@pytest.mark.parametrize(
+    "invalid", ["same-fit", "same-layout", "unqualified", "unrestricted-source"]
+)
+def test_same_tag_profile_admits_only_qualified_distinct_topology(same_tag_transition, invalid):
+    profile = same_tag_transition.profile
+    changes = {
+        "same-fit": dict(
+            same_version_source_fit=bootstrap.SameVersionSourceFit(
+                profile.policy.fit_body_sha256, profile.policy.fit_body_size
+            )
+        ),
+        "same-layout": dict(return_iio_layout=profile.source_iio_layout),
+        "unqualified": dict(policy=profile.policy.model_copy(update={"hardware_qualified": False})),
+        "unrestricted-source": dict(allowed_before_firmwares=()),
+    }
+    with pytest.raises(ValueError, match="distinct qualified FITs"):
+        replace(profile, **changes[invalid])
+
+
+@pytest.mark.parametrize(
+    ("digest", "size"),
+    [("a" * 63, 96), ("A" * 64, 96), ("0" * 64, 39), ("0" * 64, True), ("0" * 64, 0x1000001)],
+)
+def test_same_tag_source_identity_requires_exact_digest_and_size(digest, size):
+    with pytest.raises(ValueError):
+        bootstrap.SameVersionSourceFit(digest, size)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("old-version", "source firmware"),
+        ("wrong-layout", "RX scan layout"),
+        ("already-installed", "installed source FIT"),
+        ("unknown-source", "installed source FIT"),
+        ("default-same-tag", "already reports exact firmware"),
+    ],
+)
+def test_same_tag_source_rejected_without_staging(same_tag_transition, monkeypatch, change, reason):
+    trial = same_tag_transition
+    if change == "old-version":
+        trial.facts["fw_version"] = "unqualified-older-image"
+    elif change == "wrong-layout":
+        trial.facts["cf-ad9361-lpc,scan_channels"] = (
+            "voltage0",
+            "voltage1",
+            "voltage2",
+            "voltage3",
+        )
+    elif change == "default-same-tag":
+        monkeypatch.setitem(
+            bootstrap.STANDALONE_FLASH_PROFILES,
+            trial.profile.policy.profile_id,
+            replace(trial.profile, same_version_source_fit=None),
+        )
+    elif change == "already-installed":
+        trial.ssh.memory.program(_fit())
+    else:
+        trial.ssh.memory.flash[0x200000 + 80] ^= 1
+    with pytest.raises(bootstrap.BootstrapFirmwareError, match=reason):
+        trial.prepare(trial.ssh)
+    assert not trial.ssh.memory.locked
+    assert not any(
+        cmd in (bootstrap._REMOTE_STAGE_COMMAND, "upload_frm") for cmd, _ in trial.ssh.calls
+    )
+
+
+@pytest.mark.parametrize("mutation", ["none", "after-plan", "at-backup"])
+def test_same_tag_locked_backup_and_return_fit(
+    same_tag_transition, tmp_path, monkeypatch, mutation
+):
+    trial = same_tag_transition
+    plan, frm = trial.prepare(trial.ssh)
+    assert plan.flash_safety and plan.same_version_source_fit == trial.source
+    assert plan.fit_size != trial.source.size_bytes and plan.fit_sha256 != trial.source.sha256
+    if mutation == "after-plan":
+        trial.ssh.memory.flash[0x200000 + 80] ^= 1
+    if mutation == "at-backup":
+        original = bootstrap.FlashSession.prepare
+
+        def change_before_locked_read(session):
+            trial.ssh.memory.flash[0x200000 + 80] ^= 1
+            original(session)
+
+        monkeypatch.setattr(bootstrap.FlashSession, "prepare", change_before_locked_read)
+    result = bootstrap.execute_lan_flash_plan(
+        plan,
+        frm,
+        confirmation=plan.confirmation_phrase,
+        receipt_directory=tmp_path / "receipts",
+        transport=trial.ssh,
+        host_key_rotator=lambda: {"test": "rotated"},
+    )
+    if mutation == "none":
+        assert result.outcome == "success", result.error
+        assert "same_version_source_fit_verified" in result.phases
+        assert result.phases.index("same_version_source_fit_verified") < result.phases.index(
+            "pluto_frm_staged"
+        )
+        report = json.loads(Path(result.receipt_path).read_bytes())
+        assert report["read_only_source_attestation"]["fit_sha256"] == trial.source.sha256
+        assert report["read_only_return_attestation"]["fit_sha256"] == plan.fit_sha256
+    else:
+        assert (
+            result.outcome == "failed" and result.failure_classification == "qspi_write_not_started"
+        )
+        assert (
+            "source FIT changed" if mutation == "after-plan" else "locked rollback FIT"
+        ) in result.error
+        assert not any(
+            cmd in (bootstrap._REMOTE_STAGE_COMMAND, "upload_frm") for cmd, _ in trial.ssh.calls
+        )
+        assert "update" not in trial.ssh.memory.events
 
 
 def test_prepare_lan_flash_is_exact_serial_profile_and_read_only(

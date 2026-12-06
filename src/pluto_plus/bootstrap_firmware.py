@@ -234,6 +234,20 @@ _IIO_LAYOUTS = {
 
 
 @dataclass(frozen=True, slots=True)
+class SameVersionSourceFit:
+    """The exact installed FIT required by a same-tag LAN topology transition."""
+
+    sha256: str
+    size_bytes: int
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", self.sha256):
+            raise ValueError("invalid source FIT SHA-256")
+        if type(self.size_bytes) is not int or not 40 <= self.size_bytes <= 0x1000000:
+            raise ValueError("invalid source FIT size for legacy readback")
+
+
+@dataclass(frozen=True, slots=True)
 class StandaloneFlashProfile:
     """Exact mutation policy plus required post-boot capabilities."""
 
@@ -253,6 +267,7 @@ class StandaloneFlashProfile:
     source_iio_layout: StandaloneIioLayout = PAIRED_RX_TX_CAPABLE_LAYOUT
     return_iio_layout: StandaloneIioLayout = PAIRED_RX_TX_CAPABLE_LAYOUT
     allowed_before_firmwares: tuple[str, ...] = ()
+    same_version_source_fit: SameVersionSourceFit | None = None
 
     def __post_init__(self) -> None:
         if self.iiod_cpu_affinity is not None and self.iiod_rw_cpu_affinity is not None:
@@ -265,6 +280,16 @@ class StandaloneFlashProfile:
             raise ValueError("required IIO capability keys must be non-empty and unique")
         if len(self.allowed_before_firmwares) != len(set(self.allowed_before_firmwares)):
             raise ValueError("allowed source firmware identities must be unique")
+        if self.same_version_source_fit is not None and (
+            not self.persistent_allowed
+            or not self.policy.hardware_qualified
+            or self.allowed_before_firmwares != (self.policy.device_firmware,)
+            or self.same_version_source_fit.sha256 == self.policy.fit_body_sha256
+            or self.source_iio_layout.rx_scan_channels == self.return_iio_layout.rx_scan_channels
+        ):
+            raise ValueError(
+                "same-version LAN transitions require distinct qualified FITs and RX layouts"
+            )
 
 
 STANDALONE_FLASH_PROFILES = {
@@ -1120,6 +1145,34 @@ STANDALONE_FLASH_PROFILES[_GLRT_V049_RESTORE_ID] = replace(
 )
 
 
+_V065_TO_DUAL_ID = "wideband-v065-1r1t-to-2r2t"
+_V065_VERSION = "v0.65-plutoplus-spf-wideband-fixed"
+_v065_policy = FEATURE_103_V1_RELEASE_RAM_POLICY.model_copy(update={
+    "profile_id": _V065_TO_DUAL_ID,
+    "release_tag": _V065_VERSION,
+    "device_firmware": _V065_VERSION,
+    "asset_name": "plutoplus-spf-wideband-fixed-v065-pluto.dfu",
+    "asset_sha256": "0fb9b51813a2a7273604ee7a13efcfce85e673165f67b8b003b73d45574888cc",
+    "source_commit": "f9146994df24a28ee7cd0aa24832170b566fcb84",
+    "release_url": "https://github.com/misko/plutosdr-fw/tree/f9146994df24a28ee7cd0aa24832170b566fcb84",
+    "fit_body_sha256": "c7797b1c1b24c95e6f74c9191c60b3e99d3f14392735884360c60305c066e118",
+    "fit_body_size": 12_817_083,
+    "hardware_qualified": True,
+    "published_at": datetime(2026, 12, 6, tzinfo=UTC),
+})
+STANDALONE_FLASH_PROFILES[_V065_TO_DUAL_ID] = replace(
+    STANDALONE_FLASH_PROFILES[FEATURE_103_V1_RELEASE_RAM_POLICY.profile_id],
+    policy=_v065_policy,
+    persistent_allowed=True,
+    allowed_before_firmwares=(_V065_VERSION,),
+    source_iio_layout=SINGLE_RX_TX_CAPABLE_LAYOUT,
+    return_iio_layout=PAIRED_RX_TX_CAPABLE_LAYOUT,
+    same_version_source_fit=SameVersionSourceFit(
+        "9e76e90de7ef50c07663677f438334dea8dd554088e31d435c2b8eeed991c13b", 12_817_335
+    ),
+)
+
+
 def _layout_tandem(profile: StandaloneFlashProfile, layout: StandaloneIioLayout) -> bool:
     return profile.tandem_agc if layout.tandem_agc is None else layout.tandem_agc
 
@@ -1972,6 +2025,7 @@ class LanFlashPlan:
     flash_safety: FlashDecision | None = None
     source_iio_layout: str = PAIRED_RX_TX_CAPABLE_LAYOUT.layout_id
     return_iio_layout: str = PAIRED_RX_TX_CAPABLE_LAYOUT.layout_id
+    same_version_source_fit: SameVersionSourceFit | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2048,6 +2102,10 @@ def prepare_usb_flash_plan(
         )
     if force_blank_serial and mutation_profile_id != CANONICAL_POLICY.profile_id:
         raise BootstrapFirmwareError("blank-serial recovery accepts only the canonical policy")
+    if profile.same_version_source_fit is not None:
+        raise BootstrapFirmwareError(
+            "this topology transition requires a serial-attested LAN flash"
+        )
     policy = (
         BOOTSTRAP_POLICY if mutation_profile_id == CANONICAL_POLICY.profile_id else profile.policy
     )
@@ -2210,7 +2268,8 @@ def prepare_lan_flash_plan(
     before_phy = str(facts.get("ad9361-phy,model") or "").strip()
     if not before_firmware or before_phy not in SUPPORTED_AD936X_PHY_MODELS:
         raise BootstrapFirmwareError("LAN target did not expose complete firmware/PHY facts")
-    if before_firmware == profile.policy.device_firmware:
+    source_fit = profile.same_version_source_fit
+    if before_firmware == profile.policy.device_firmware and source_fit is None:
         raise BootstrapFirmwareError(
             f"LAN target already reports exact firmware {before_firmware!r}; refusing a rewrite"
         )
@@ -2228,6 +2287,20 @@ def prepare_lan_flash_plan(
         transport="source LAN",
     )
 
+    decision = _plan_flash_safety(flash_transport, fit, serial)
+    if source_fit is not None and flash_transport is not None:
+        source_readback = flash_transport.run(
+            f"sh -s -- {serial} {source_fit.size_bytes}",
+            stdin=_REMOTE_RECONCILE_SCRIPT,
+            timeout_s=120,
+        )
+        observed = _parse_reconciliation_report(source_readback)
+        if (observed["serial"], observed["firmware"], observed["fit_sha256"]) != (
+            serial, before_firmware, source_fit.sha256
+        ):
+            raise BootstrapFirmwareError(
+                "installed source FIT or identity differs from topology profile"
+            )
     return (
         LanFlashPlan(
             plan_id=str(uuid.uuid4()),
@@ -2240,7 +2313,8 @@ def prepare_lan_flash_plan(
             image_sha256=image_sha256,
             fit_sha256=fit_sha256,
             fit_size=len(fit),
-            flash_safety=_plan_flash_safety(flash_transport, fit, serial),
+            flash_safety=decision,
+            same_version_source_fit=source_fit,
             frm_sha256=hashlib.sha256(frm).hexdigest(),
             expected_firmware=profile.policy.device_firmware,
             mutation_profile_id=mutation_profile_id,
@@ -2456,6 +2530,8 @@ def execute_lan_flash_plan(
         mutation_profile_id=plan.mutation_profile_id,
     )
     _require_same_lan_plan(plan, fresh_plan, fresh_frm, frm)
+    if plan.same_version_source_fit is not None and plan.flash_safety is None:
+        raise BootstrapFirmwareError("same-version flash requires an SSH-attested source FIT plan")
     profile = STANDALONE_FLASH_PROFILES.get(plan.mutation_profile_id)
     if profile is None:  # pragma: no cover - revalidated immutable plan
         raise BootstrapFirmwareError("LAN flash plan names an unknown profile")
@@ -2496,8 +2572,10 @@ def execute_lan_flash_plan(
             _require_rx_only_iio_safe(f"ip:{plan.host}", plan.target_serial)
             phases.append("source_rx_only_attested")
         _update_receipt(receipt_path, receipt, phases)
+        source_fit = profile.same_version_source_fit
+        read_size = source_fit.size_bytes if source_fit is not None else plan.fit_size
         safe_output = transport.run(
-            f"sh -s -- {plan.target_serial} {plan.fit_size}",
+            f"sh -s -- {plan.target_serial} {read_size}",
             stdin=_REMOTE_RECONCILE_SCRIPT,
             timeout_s=120,
         )
@@ -2508,6 +2586,8 @@ def execute_lan_flash_plan(
             raise BootstrapFirmwareError("remote TX-safe preflight serial changed")
         if safe_fields["firmware"] != plan.before_firmware:
             raise BootstrapFirmwareError("remote TX-safe preflight firmware changed")
+        if source_fit is not None and safe_fields["fit_sha256"] != source_fit.sha256:
+            raise BootstrapFirmwareError("installed source FIT changed before staging")
         _require_remote_tx_safe(safe_fields, profile.source_iio_layout)
         phases.append("remote_tx_safe_read_only_attested")
         _update_receipt(receipt_path, receipt, phases)
@@ -2522,6 +2602,17 @@ def execute_lan_flash_plan(
         flash_session.prepare()
         receipt["flash_safety"] = asdict(decision)
         receipt["recovery_evidence"] = str(flash_session.directory)
+        if source_fit is not None:
+            rollback = flash_session.directory / "rollback.fit"
+            with rollback.open("rb") as saved_fit:
+                if (
+                    rollback.stat().st_size != source_fit.size_bytes
+                    or hashlib.file_digest(saved_fit, "sha256").hexdigest() != source_fit.sha256
+                ):
+                    raise BootstrapFirmwareError(
+                        "locked rollback FIT differs from the topology profile"
+                    )
+            phases.append("same_version_source_fit_verified")
         phases.append("physical_flash_guard_passed")
         _update_receipt(receipt_path, receipt, phases)
 
@@ -3148,6 +3239,7 @@ def _require_same_lan_plan(
         "trust_model",
         "source_iio_layout",
         "return_iio_layout",
+        "same_version_source_fit",
     ):
         if getattr(fresh_plan, field) != getattr(plan, field):
             raise BootstrapFirmwareError(f"LAN flash precondition changed: {field}")

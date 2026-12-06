@@ -1301,6 +1301,21 @@ path.
 
 ### Guarded persistent flash over LAN
 
+For a v0.65 Pluto+ running the physical 1R1T image, select
+`--profile wideband-v065-1r1t-to-2r2t` with `firmware flash-lan` to install
+the dual-receiver `plutoplus-spf-wideband-fixed-v065-pluto.dfu`. Both
+images report `v0.65-plutoplus-spf-wideband-fixed`. The source must have the
+single-receiver IIO layout and the 12,817,335-byte FIT with SHA-256
+`9e76e90de7ef50c07663677f438334dea8dd554088e31d435c2b8eeed991c13b`.
+The target DFU SHA-256 is
+`0fb9b51813a2a7273604ee7a13efcfce85e673165f67b8b003b73d45574888cc`.
+The credential-free inspection prints the required source identity. Before
+dispatch the executable path checks the installed FIT over pinned SSH and
+compares the exact rollback image saved under the device lock. The return
+checks verify the new FIT and the paired receiver layout. The receipt records
+`same_version_source_fit_verified` when the pre-write checks pass. This
+profile targets the 10 MS/s paired capture configuration.
+
 For a network-only radio whose key was enrolled as above, `firmware flash-lan`
 provides a standalone, receipt-bound persistent update. It accepts only a literal
 private IPv4 address, one exact serial, and an immutable hardware-qualified
