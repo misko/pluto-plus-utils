@@ -184,12 +184,15 @@ class ContinuousVisit(wire.ScanVisit):
     protocol_version: int = VERSION
 
     def pack(self) -> bytes:
+        return self._pack_dwell(20)
+
+    def _pack_dwell(self, dwell_ms: int) -> bytes:
         if self.protocol_version != VERSION or self.source_rate_hz not in RATES:
             raise wire.AdaptiveScanProtocolError("continuous visit rate/version changed")
         count = self.valid_end - self.valid_start
-        expected = self.source_rate_hz * 20 // 1000
+        expected = self.source_rate_hz * dwell_ms // 1000
         if count > expected:
-            raise wire.AdaptiveScanProtocolError("continuous visit support exceeds 20 ms")
+            raise wire.AdaptiveScanProtocolError(f"continuous visit support exceeds {dwell_ms} ms")
         if self.result is wire.VisitResult.COMPLETE and count != expected:
             raise wire.AdaptiveScanProtocolError(
                 f"continuous COMPLETE visit must contain {expected} samples"
@@ -200,6 +203,10 @@ class ContinuousVisit(wire.ScanVisit):
 
     @classmethod
     def unpack(cls, raw: bytes | bytearray | memoryview) -> ContinuousVisit:
+        return cls._unpack_dwell(raw, 20)
+
+    @classmethod
+    def _unpack_dwell(cls, raw: bytes | bytearray | memoryview, dwell_ms: int) -> ContinuousVisit:
         flags = struct.unpack_from("<I", raw, 12)[0] if len(raw) == wire.VISIT_BYTES else 0
         packet = wire._check(raw, b"SPVR", wire.VISIT_BYTES, flags, versions=(VERSION,))
         try:
@@ -215,7 +222,7 @@ class ContinuousVisit(wire.ScanVisit):
             )
         )
         result = cls(**(_fields(legacy) | {"protocol_version": VERSION, "result": result_kind}))
-        if result.pack() != packet:
+        if result._pack_dwell(dwell_ms) != packet:
             raise wire.AdaptiveScanProtocolError("continuous visit is not canonical")
         return result
 

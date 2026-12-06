@@ -1,11 +1,11 @@
-"""Negotiated v6 position and v7 variable-length ordered scans."""
+"""Negotiated ordered scans with fixed or per-target dwell."""
 
 from __future__ import annotations
 
 import dataclasses
 import struct
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from typing import NamedTuple
 
@@ -33,6 +33,9 @@ VISIT_BYTES = 224
 TARGETS = 24
 SLOTS = 8
 VARIABLE_VERSION = 7
+DWELL_VERSION = 8
+MIN_DWELL_MS = 20
+MAX_DWELL_MS = 100
 
 
 class BankLayout(NamedTuple):
@@ -40,13 +43,16 @@ class BankLayout(NamedTuple):
     maximum: int
     setup_bytes: int
     visit_bytes: int
+    target_bytes: int
 
 
 def bank_layout(version: int) -> BankLayout:
     if version == VERSION:
-        return BankLayout(TARGETS, TARGETS, SETUP_BYTES, VISIT_BYTES)
+        return BankLayout(TARGETS, TARGETS, SETUP_BYTES, VISIT_BYTES, 40)
     if version == VARIABLE_VERSION:
-        return BankLayout(1, 48, 2080, 232)
+        return BankLayout(1, 48, 2080, 232, 40)
+    if version == DWELL_VERSION:
+        return BankLayout(1, 48, 2272, 236, 44)
     raise wire.AdaptiveScanProtocolError(f"unsupported banked scan version {version}")
 
 
@@ -72,6 +78,7 @@ class PositionCapabilities(wire.ScanCapabilities):
     def validate(self) -> None:
         if self != PositionCapabilities(
             maximum_targets=bank_layout(self.protocol_version).maximum,
+            maximum_dwell_ms=MAX_DWELL_MS if self.protocol_version == DWELL_VERSION else 20,
             protocol_version=self.protocol_version,
         ):
             raise wire.AdaptiveScanProtocolError("unsupported ordered scan capabilities")
@@ -84,6 +91,7 @@ class PositionCapabilities(wire.ScanCapabilities):
         struct.pack_into("<H", packet, 4, self.protocol_version)
         struct.pack_into("<I", packet, 16, self.rate_mask)
         struct.pack_into("<I", packet, 28, self.maximum_targets)
+        struct.pack_into("<I", packet, 40, self.maximum_dwell_ms)
         return wire._finish(packet)
 
     @classmethod
@@ -91,7 +99,11 @@ class PositionCapabilities(wire.ScanCapabilities):
         cls, raw: bytes | bytearray | memoryview, version: int = VERSION
     ) -> PositionCapabilities:
         packet = wire._check(raw, b"SPCP", wire.CAPS_BYTES, 0, versions=(version,))
-        result = cls(maximum_targets=bank_layout(version).maximum, protocol_version=version)
+        result = cls(
+            maximum_targets=bank_layout(version).maximum,
+            protocol_version=version,
+            maximum_dwell_ms=MAX_DWELL_MS if version == DWELL_VERSION else 20,
+        )
         if result.pack() != packet:
             raise wire.AdaptiveScanProtocolError("ordered scan capabilities are not canonical")
         return result
@@ -100,6 +112,7 @@ class PositionCapabilities(wire.ScanCapabilities):
 @dataclasses.dataclass(frozen=True, slots=True)
 class PositionTarget(wire.ScanTarget):
     profile_image: bytes = b""
+    dwell_ms: int = 20
 
     def validate(self) -> None:
         if (
@@ -125,7 +138,9 @@ class PositionSetup(wire.ScanSetup):
     def _first_slots(self) -> wire.ScanSetup:
         # The common radio and bounded queue fields use the original setup codec.
         fields = _fields(self)
-        fields.update(protocol_version=2, duration_ms=120, targets=self.targets[:SLOTS])
+        fields.update(
+            protocol_version=2, duration_ms=120, dwell_ms=20, targets=self.targets[:SLOTS]
+        )
         return wire.ScanSetup(**fields)
 
     def validate(self) -> None:
@@ -137,33 +152,50 @@ class PositionSetup(wire.ScanSetup):
             or self.analog_bandwidth_hz != 8_000_000
             or self.rx_mask != 3
             or self.transition_budget_ms != 20
-            or self.dwell_ms != 20
             or self.duration_ms != 0
             or self.maximum_boost != 1
             or tuple(t.channel for t in self.targets) != tuple(range(n))
             or any(t.baseline_weight != 1 for t in self.targets)
         ):
             raise wire.AdaptiveScanProtocolError("invalid ordered scan count, geometry or targets")
+        upper = MAX_DWELL_MS if self.protocol_version == DWELL_VERSION else MIN_DWELL_MS
         for target in self.targets:
             target.validate()
+            if type(target.dwell_ms) is not int or not MIN_DWELL_MS <= target.dwell_ms <= upper:
+                raise wire.AdaptiveScanProtocolError(
+                    f"target dwell outside {MIN_DWELL_MS}..{upper} ms"
+                )
+        if self.dwell_ms != max(t.dwell_ms for t in self.targets):
+            raise wire.AdaptiveScanProtocolError("setup dwell differs from maximum target dwell")
+        if (
+            self.protocol_version == DWELL_VERSION
+            and self.maximum_queue_bytes < self.dwell_ms * 80_000
+        ):
+            raise wire.AdaptiveScanProtocolError("queue budget cannot hold the longest visit")
+        if self.dwell_ms + self.transition_budget_ms > self.application_delay_ms:
+            raise wire.AdaptiveScanProtocolError("application delay cannot cover longest target")
         self._first_slots().validate()
-        if (self.dwell_ms + self.transition_budget_ms) * n > self.maximum_revisit_ms:
+        if (
+            sum(t.dwell_ms + self.transition_budget_ms for t in self.targets)
+            > self.maximum_revisit_ms
+        ):
             raise wire.AdaptiveScanProtocolError("maximum revisit cannot cover plan")
 
     def pack(self) -> bytes:
         self.validate()
         if any(len(t.profile_image) != 16 or not t.profile_crc32 for t in self.targets):
             raise wire.AdaptiveScanProtocolError("scan needs all prepared profile images")
-        packet = bytearray(bank_layout(self.protocol_version).setup_bytes)
+        layout = bank_layout(self.protocol_version)
+        packet = bytearray(layout.setup_bytes)
         packet[:144] = self._first_slots().pack()[:144]
         wire._header(packet, b"SPSQ", 1, self.protocol_version)
-        struct.pack_into("<I", packet, 48, 0)
+        struct.pack_into("<II", packet, 48, 0, self.dwell_ms)
         struct.pack_into("<I", packet, 96, len(self.targets))
         for index, target in enumerate(self.targets):
             struct.pack_into(
                 "<IIQII16s",
                 packet,
-                144 + index * 40,
+                144 + index * layout.target_bytes,
                 target.channel,
                 target.profile,
                 target.frequency_hz,
@@ -171,6 +203,10 @@ class PositionSetup(wire.ScanSetup):
                 target.profile_crc32,
                 target.profile_image,
             )
+            if self.protocol_version == DWELL_VERSION:
+                struct.pack_into(
+                    "<I", packet, 144 + index * layout.target_bytes + 40, target.dwell_ms
+                )
         return wire._finish(packet)
 
     @classmethod
@@ -180,14 +216,18 @@ class PositionSetup(wire.ScanSetup):
         n = struct.unpack_from("<I", packet, 96)[0]
         if not layout.minimum <= n <= layout.maximum:
             raise wire.AdaptiveScanProtocolError("setup target count outside capacity")
-        wire._require_zero(packet, 144 + n * 40, len(packet) - 4)
+        wire._require_zero(packet, 144 + n * layout.target_bytes, len(packet) - 4)
+        target_format = "<IIQII16sI" if version == DWELL_VERSION else "<IIQII16s"
         targets = tuple(
-            PositionTarget(*struct.unpack_from("<IIQII16s", packet, 144 + i * 40)) for i in range(n)
+            PositionTarget(
+                *struct.unpack_from(target_format, packet, 144 + i * layout.target_bytes)
+            )
+            for i in range(n)
         )
         legacy = bytearray(wire.SETUP_BYTES)
         legacy[:144] = packet[:144]
         wire._header(legacy, b"SPSQ", 1, 2)
-        struct.pack_into("<I", legacy, 48, 120)
+        struct.pack_into("<II", legacy, 48, 120, 20)
         struct.pack_into("<I", legacy, 96, min(n, SLOTS))
         for index, target in enumerate(targets[:SLOTS]):
             struct.pack_into(
@@ -202,11 +242,36 @@ class PositionSetup(wire.ScanSetup):
             )
         base = wire.ScanSetup.unpack(wire._finish(legacy))
         result = cls(
-            **(_fields(base) | {"targets": targets, "protocol_version": version, "duration_ms": 0})
+            **(
+                _fields(base)
+                | {
+                    "targets": targets,
+                    "protocol_version": version,
+                    "duration_ms": 0,
+                    "dwell_ms": struct.unpack_from("<I", packet, 52)[0],
+                }
+            )
         )
         if result.pack() != packet:
             raise wire.AdaptiveScanProtocolError("ordered scan setup is not canonical")
         return result
+
+
+def expand_dwell_ms(dwell_ms: int | Sequence[int], count: int) -> tuple[int, ...]:
+    values = (dwell_ms,) if isinstance(dwell_ms, int) else tuple(dwell_ms)
+    if len(values) == 1:
+        values *= count
+    if (
+        not count
+        or len(values) != count
+        or any(
+            type(value) is not int or not MIN_DWELL_MS <= value <= MAX_DWELL_MS for value in values
+        )
+    ):
+        raise ValueError(
+            "supply one dwell or one per IF, in whole milliseconds from 20 through 100"
+        )
+    return values
 
 
 def build_position_setup(
@@ -216,10 +281,13 @@ def build_position_setup(
     seed: int,
     frequencies_hz: tuple[int, ...],
     analysis_digest: bytes,
-    protocol_version: int = VERSION,
+    protocol_version: int | None = None,
+    dwell_ms: int | Sequence[int] | None = None,
 ) -> PositionSetup:
     from .continuous_scan import _continuous_setup
 
+    if protocol_version is None:
+        protocol_version = DWELL_VERSION if dwell_ms is not None else VERSION
     count = len(frequencies_hz)
     layout = bank_layout(protocol_version)
     if not layout.minimum <= count <= layout.maximum:
@@ -233,13 +301,20 @@ def build_position_setup(
         source_rate_hz=10_000_000,
         analog_bandwidth_hz=8_000_000,
     )
+    if (dwell_ms is not None) != (protocol_version == DWELL_VERSION):
+        raise ValueError("explicit per-target dwell requires protocol 8")
+    dwells = expand_dwell_ms(dwell_ms, count) if dwell_ms is not None else (20,) * count
     result = PositionSetup(
         **(
             _fields(base)
             | {
                 "protocol_version": protocol_version,
+                "dwell_ms": max(dwells),
+                # Include time for each recall and slot replacement at long dwell.
+                "maximum_revisit_ms": max(base.maximum_revisit_ms, sum(dwells) + count * 40),
                 "targets": tuple(
-                    PositionTarget(i, i % SLOTS, hz, 1, 0) for i, hz in enumerate(frequencies_hz)
+                    PositionTarget(i, i % SLOTS, hz, 1, 0, dwell_ms=dwells[i])
+                    for i, hz in enumerate(frequencies_hz)
                 ),
             }
         )
@@ -260,6 +335,7 @@ class PositionVisit(wire.ScanVisit):
     rx_mask: int = 3
     plan_digest: bytes = bytes(32)
     target_count: int = TARGETS
+    requested_dwell_ms: int = 20
 
     def pack(self) -> bytes:
         from .continuous_scan import ContinuousVisit
@@ -272,8 +348,13 @@ class PositionVisit(wire.ScanVisit):
             or self.profile != self.target % SLOTS
             or self.sweep != self.visit // self.target_count
             or (
-                self.protocol_version == VARIABLE_VERSION and self.eligible_mask != 1 << self.target
+                self.protocol_version >= VARIABLE_VERSION and self.eligible_mask != 1 << self.target
             )
+            or type(self.requested_dwell_ms) is not int
+            or not MIN_DWELL_MS
+            <= self.requested_dwell_ms
+            <= (MAX_DWELL_MS if self.protocol_version == DWELL_VERSION else MIN_DWELL_MS)
+            or self.iq_bytes != (self.valid_end - self.valid_start) * 8
             or not self.transition_before
             <= self.load_after
             <= self.recall_before
@@ -298,14 +379,16 @@ class PositionVisit(wire.ScanVisit):
         names = {field.name for field in dataclasses.fields(wire.ScanVisit)}
         values = {key: value for key, value in _fields(self).items() if key in names}
         values.update(protocol_version=5, target=self.target % SLOTS, eligible_mask=255)
-        legacy = ContinuousVisit(**values).pack()
+        legacy = ContinuousVisit(**values)._pack_dwell(self.requested_dwell_ms)
         packet = bytearray(layout.visit_bytes)
         packet[:140] = legacy[:140]
         wire._header(packet, b"SPVR", self.flags, self.protocol_version)
         struct.pack_into("<I", packet, 112, self.target)
         struct.pack_into("<I", packet, 124, self.eligible_mask & 0xFFFF_FFFF)
-        if self.protocol_version == VARIABLE_VERSION:
+        if self.protocol_version >= VARIABLE_VERSION:
             struct.pack_into("<II", packet, 220, self.eligible_mask >> 32, self.target_count)
+        if self.protocol_version == DWELL_VERSION:
+            struct.pack_into("<I", packet, 228, self.requested_dwell_ms)
         struct.pack_into(
             "<QQQQQII32s",
             packet,
@@ -331,7 +414,7 @@ class PositionVisit(wire.ScanVisit):
         target = struct.unpack_from("<I", packet, 112)[0]
         eligible = struct.unpack_from("<I", packet, 124)[0]
         n = TARGETS
-        if version == VARIABLE_VERSION:
+        if version >= VARIABLE_VERSION:
             upper, n = struct.unpack_from("<II", packet, 220)
             eligible |= upper << 32
         if not layout.minimum <= n <= layout.maximum or eligible >> n:
@@ -343,7 +426,8 @@ class PositionVisit(wire.ScanVisit):
         struct.pack_into("<I", legacy, 124, 255)
         from .continuous_scan import ContinuousVisit
 
-        base = ContinuousVisit.unpack(wire._finish(legacy))
+        dwell = struct.unpack_from("<I", packet, 228)[0] if version == DWELL_VERSION else 20
+        base = ContinuousVisit._unpack_dwell(wire._finish(legacy), dwell)
         extension = struct.unpack_from("<QQQQQII32s", packet, 140)
         result = cls(
             **(
@@ -351,6 +435,7 @@ class PositionVisit(wire.ScanVisit):
                 | {
                     "protocol_version": version,
                     "target_count": n,
+                    "requested_dwell_ms": dwell,
                     "target": target,
                     "eligible_mask": eligible,
                     **dict(
@@ -466,11 +551,13 @@ class PositionClient(AdaptiveScanClient):
         setup: wire.ScanSetup,
         *,
         device: str = "cf-ad9361-lpc",
-        samples_per_block: int = 100_000,
+        samples_per_block: int | None = None,
         scan_mask: str | None = None,
     ) -> PositionSession:
         if not isinstance(setup, PositionSetup) or setup.protocol_version != self.protocol_version:
             raise ValueError("ordered scan client requires separate position setup")
+        if samples_per_block is None:
+            samples_per_block = 200_000 if self.protocol_version == DWELL_VERSION else 100_000
         session = AdaptiveScanClient.start(
             self, setup, device=device, samples_per_block=samples_per_block, scan_mask=scan_mask
         )
@@ -506,6 +593,10 @@ class VariableScanClient(PositionClient):
     protocol_version = VARIABLE_VERSION
 
 
+class DwellScanClient(PositionClient):
+    protocol_version = DWELL_VERSION
+
+
 class PositionSession(AdaptiveScanSession):
     _owner: PositionClient
     setup: PositionSetup
@@ -529,6 +620,10 @@ class PositionSession(AdaptiveScanSession):
         ):
             raise AdaptiveScanTransportError("ordered scan target order changed")
         target = self.setup.targets[record.target]
+        if record.requested_dwell_ms != target.dwell_ms:
+            raise AdaptiveScanTransportError(
+                "ordered scan visit dwell differs from selected target"
+            )
         if record.plan_digest != self.setup.analysis_digest:
             raise AdaptiveScanTransportError("ordered scan visit plan digest changed")
         if record.result is wire.VisitResult.COMPLETE:
