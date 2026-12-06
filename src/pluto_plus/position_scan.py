@@ -367,6 +367,14 @@ class PositionVisit(wire.ScanVisit):
             or not any(self.plan_digest)
         ):
             raise wire.AdaptiveScanProtocolError("ordered scan visit identity or timing changed")
+        if self.protocol_version == DWELL_VERSION and (
+            (self.result is wire.VisitResult.COMPLETE and self.missing_samples_before)
+            or (
+                self.result in (wire.VisitResult.SKIP_CAPACITY, wire.VisitResult.SKIP_AGE)
+                and self.iq_bytes
+            )
+        ):
+            raise wire.AdaptiveScanProtocolError("ordered scan IQ contradicts the visit outcome")
         if self.result is wire.VisitResult.COMPLETE and (
             not self.slot_generation
             or not self.original_profile_crc32

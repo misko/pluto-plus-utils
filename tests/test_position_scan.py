@@ -696,6 +696,12 @@ def test_v8_plan_receipts_negotiate_target_specific_counter_support(dwells):
         assert parsed == rec
         session._validate_visit(parsed)
     last = rec
+    failed_gap = dataclasses.replace(last, missing_samples_before=1)
+    with pytest.raises(old.AdaptiveScanProtocolError, match="outcome"):
+        failed_gap.pack()
+    for result in (old.VisitResult.SKIP_CAPACITY, old.VisitResult.SKIP_AGE):
+        with pytest.raises(old.AdaptiveScanProtocolError, match="outcome"):
+            dataclasses.replace(last, result=result).pack()
     wrong_dwell = 100 if last.requested_dwell_ms != 100 else 20
     forged = dataclasses.replace(
         last,
@@ -792,6 +798,13 @@ def test_v8_archive_verifies_each_dwell_and_rejects_rehashed_wrong_receipt(tmp_p
     with (path / "visits.bin").open("r+b") as stream:
         stream.seek(4 + 236 + 8 + 1_600_000 + 4)
         raw = bytearray(stream.read(236))
+        malformed = bytearray(raw)
+        struct.pack_into("<I", malformed, 120, int(old.VisitResult.SKIP_AGE))
+        stream.seek(-236, 1)
+        stream.write(old._finish(malformed))
+        stream.flush()
+        with pytest.raises(ValueError, match="skipped visit contains IQ"):
+            verify_position_scan(path)
         struct.pack_into("<I", raw, 228, 20)
         stream.seek(-236, 1)
         stream.write(old._finish(raw))

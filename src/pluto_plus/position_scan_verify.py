@@ -187,6 +187,8 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
                 raise ValueError("receipt dwell differs from selected IF")
             if end - start > samples or count != iq_bytes or count != (end - start) * 8:
                 raise ValueError("IQ support or byte count changed")
+            if version == 8 and result in (2, 3) and count:
+                raise ValueError("skipped visit contains IQ")
             if previous_end is not None and before < previous_end:
                 raise ValueError("source counter intervals overlap")
             if result == 1:  # COMPLETE in the published VisitResult enum.
