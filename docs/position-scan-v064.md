@@ -80,3 +80,37 @@ the plan length, target, physical slot, replacement generation, measured IF,
 guard, counters, payload hashes, terminal accounting and restoration. Saved
 counter and tuning receipts establish the origin and integrity of the IQ.
 A known input tone provides an additional independent RF check.
+
+## Different dwell at each IF
+
+On firmware with protocol v8, each entry can request **20 through 100 whole
+milliseconds of valid IQ**. Both RX streams share the same IF and capture
+window. The separate 20 ms post-recall guard applies to every visit. Use one
+`--dwell-ms` for every IF in list order, or supply one value to apply it to the
+whole list. Repeated frequencies can have different dwell times.
+
+```sh
+python -m pluto_plus.position_scan_record --uri ip:192.168.1.15 \
+  --serial DEVELOPMENT_SERIAL --output ./mixed-dwell --duration 5 \
+  --if-hz 1081328125 --dwell-ms 20 --if-hz 1096328125 --dwell-ms 100 \
+  --if-hz 1111328125 --dwell-ms 20 --if-hz 1331328125 --dwell-ms 100
+python -m pluto_plus.position_scan_verify ./mixed-dwell --minimum-sweeps 2
+```
+
+In Python, pass `dwell_ms=(20, 100, 20, 100)` and the four ordered
+`frequencies_hz` to `record_position_scan`. A 20 ms visit contains 200,000
+complex samples per RX and 1.6 MB of interleaved CI16 across both RXs.
+A 100 ms visit contains 1,000,000 samples per RX and 8 MB. The example
+therefore requires at least 320 ms per sweep, plus profile load, PLL lock and
+scheduling time. Use the archive verifier's revisit distribution for the
+measured period. Choose an output drive that can sustain the data rate.
+
+The host negotiates `SCANCAPS8` before radio preparation. It includes
+`dwell_ms` and per-target `window_samples` arrays in the plan, checks each
+receipt against the selected IF's dwell, and verifies the counter span and
+payload size for each COMPLETE window. At 10 MS/s one 200,000-sample DMA block
+covers 20 ms. The device assembles longer windows across consecutive blocks.
+The v8 recorder requests 24 blocks (38.4 MB dual RX), reads the configuration
+back and restores the prior count on close. This gives the device room to retain
+a long visit for Ethernet delivery while reserving the following visits.
+Omitting `--dwell-ms` retains v7 for explicit IFs and v6 for the station plan.

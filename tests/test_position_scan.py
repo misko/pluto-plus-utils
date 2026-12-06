@@ -53,7 +53,7 @@ def test_recorder_holds_station_lock_and_cleanup_runs_on_start_failure(tmp_path)
     assert json.loads((output / "capture.json").read_text())["error"]
 
 
-def setup(digest=b"a" * 32, *, frequencies=FREQUENCIES, version=6):
+def setup(digest=b"a" * 32, *, frequencies=FREQUENCIES, version=6, dwells=None):
     value = build_position_setup(
         session=1,
         generation=2,
@@ -61,6 +61,7 @@ def setup(digest=b"a" * 32, *, frequencies=FREQUENCIES, version=6):
         frequencies_hz=frequencies,
         analysis_digest=digest,
         protocol_version=version,
+        dwell_ms=dwells,
     )
     return dataclasses.replace(
         value,
@@ -122,7 +123,13 @@ def visit(sequence=0, plan=None, slot_generation=None):
     plan = plan or setup()
     n = len(plan.targets)
     target = plan.targets[sequence % n]
-    start = (1 << 32) - 100_000 + sequence * 450_000
+    start = (
+        (1 << 32)
+        - 100_000
+        + sequence * 250_000
+        + sequence // n * sum(t.dwell_ms for t in plan.targets) * 10_000
+        + sum(t.dwell_ms for t in plan.targets[: sequence % n]) * 10_000
+    )
     return PositionVisit(
         session=plan.session,
         generation=plan.generation,
@@ -135,17 +142,18 @@ def visit(sequence=0, plan=None, slot_generation=None):
         recall_before=start - 209_000,
         transition_after=start - 200_000,
         valid_start=start,
-        valid_end=start + 200_000,
+        valid_end=start + target.dwell_ms * 10_000,
         frequency_hz=target.frequency_hz,
         verified_frequency_hz=target.frequency_hz - 2,
-        iq_bytes=1_600_000,
+        iq_bytes=target.dwell_ms * 80_000,
+        requested_dwell_ms=target.dwell_ms,
         missing_samples_before=0,
         analog_bandwidth_hz=8_000_000,
         source_rate_hz=10_000_000,
         target=target.channel,
         profile=target.profile,
         result=old.VisitResult.COMPLETE,
-        eligible_mask=(1 << target.channel) if plan.protocol_version == 7 else 0xFF_FFFF,
+        eligible_mask=(1 << target.channel) if plan.protocol_version >= 7 else 0xFF_FFFF,
         effective_weight=65536,
         profile_crc32=123,
         original_profile_crc32=target.profile_crc32,
@@ -416,10 +424,16 @@ def test_v7_half_rate_calibration_preserves_all_48_nominal_ifs():
     nominal = FREQUENCIES + tuple(hz + 7_500_000 for hz in FREQUENCIES)
     radio = RFPLLRadio()
     assert [i for i, hz in enumerate(nominal) if abs(radio.achieved(hz) - hz) > 2] == [
-        32, 33, 41, 42, 47,
+        32,
+        33,
+        41,
+        42,
+        47,
     ]
     preparation = prepare_position_scan_radio(
-        radio.identity.uri, "serial", setup(frequencies=nominal, version=7),
+        radio.identity.uri,
+        "serial",
+        setup(frequencies=nominal, version=7),
         radio_factory=lambda *_: radio,
     )
     assert tuple(t.frequency_hz for t in preparation.setup.targets) == nominal
@@ -428,13 +442,16 @@ def test_v7_half_rate_calibration_preserves_all_48_nominal_ifs():
     assert radio.active is None
 
 
-@pytest.mark.parametrize("nominal", [
-    (3_100_000_023,),  # Upper even reads +3; lower neighbor satisfies the strict check.
-    (3_100_000_014,),  # Even command reads -4; upper neighbor satisfies it.
-    (3_100_000_013,),  # Even readback is -3 while the full-Hz profile is good at -2.
-    (70_000_000, 70_000_001, 6_000_000_000, 5_999_999_999, 70_000_000),
-    (1_234_567_891, 1_234_567_892, 1_234_567_891, 1_234_567_891),
-])
+@pytest.mark.parametrize(
+    "nominal",
+    [
+        (3_100_000_023,),  # Upper even reads +3; lower neighbor satisfies the strict check.
+        (3_100_000_014,),  # Even command reads -4; upper neighbor satisfies it.
+        (3_100_000_013,),  # Even readback is -3 while the full-Hz profile is good at -2.
+        (70_000_000, 70_000_001, 6_000_000_000, 5_999_999_999, 70_000_000),
+        (1_234_567_891, 1_234_567_892, 1_234_567_891, 1_234_567_891),
+    ],
+)
 def test_v7_half_rate_neighbors_repeated_endpoints_and_single_if_restore(nominal):
     from pluto_plus.adaptive_scan_radio import restore_adaptive_scan_radio
 
@@ -459,7 +476,9 @@ def test_v7_immutable_tuning_miss_aborts_and_restores():
     radio = StuckRadio()
     with pytest.raises(Exception, match="cannot meet profile tolerance"):
         prepare_position_scan_radio(
-            radio.identity.uri, "serial", setup(frequencies=frequencies(1), version=7),
+            radio.identity.uri,
+            "serial",
+            setup(frequencies=frequencies(1), version=7),
             radio_factory=lambda *_: radio,
         )
     assert radio.restored and radio.closed and not radio.calibrations
@@ -639,3 +658,268 @@ def test_v7_firmware_golden_frames_round_trip_without_byte_changes():
     raw = (directory / "terminal7.bin").read_bytes()
     terminal = PositionTerminal.unpack(raw, 7)
     assert terminal.planned == 97 and terminal.pack() == raw
+
+
+@pytest.mark.parametrize("dwells", [(20, 100) * 24, (100,) * 48, (20, 33, 99)])
+def test_v8_plan_receipts_negotiate_target_specific_counter_support(dwells):
+    from pluto_plus.position_scan import DwellScanClient
+
+    plan = setup(frequencies=frequencies(len(dwells)), version=8, dwells=dwells)
+    assert plan.dwell_ms == max(dwells)
+    assert plan.maximum_revisit_ms >= sum(dwells) + 20 * len(dwells)
+    assert plan.maximum_queue_bytes == 51_200_000
+    raw = plan.pack()
+    assert len(raw) == 2272
+    assert struct.unpack_from("<I", raw, 52)[0] == max(dwells)
+    assert [
+        struct.unpack_from("<I", raw, 144 + i * 44 + 40)[0] for i in range(len(dwells))
+    ] == list(dwells)
+    assert PositionSetup.unpack(raw, 8) == plan
+    for offset, wrong in [(52, 10), (184, 0), (2264, 1)]:
+        malformed = bytearray(raw)
+        struct.pack_into("<I", malformed, offset, wrong)
+        with pytest.raises(old.AdaptiveScanProtocolError):
+            PositionSetup.unpack(old._finish(malformed), 8)
+    caps = PositionCapabilities(maximum_targets=48, maximum_dwell_ms=100, protocol_version=8)
+    sock = Socket(b"96\n" + caps.pack())
+    client = DwellScanClient("fixture", connector=lambda *_: sock)
+    assert client.capabilities() == caps
+    assert sock.sent == b"SCANCAPS8 96\n"
+    session = PositionSession(client, sock, "device", plan)
+    for rec in sequence_records(plan, 2):
+        payload = rec.pack()
+        assert (
+            len(payload) == 236 and struct.unpack_from("<I", payload, 228)[0] == dwells[rec.target]
+        )
+        assert rec.iq_bytes == dwells[rec.target] * 80_000
+        parsed = PositionVisit.unpack(payload, 8)
+        assert parsed == rec
+        session._validate_visit(parsed)
+    last = rec
+    failed_gap = dataclasses.replace(last, missing_samples_before=1)
+    with pytest.raises(old.AdaptiveScanProtocolError, match="outcome"):
+        failed_gap.pack()
+    for result in (old.VisitResult.SKIP_CAPACITY, old.VisitResult.SKIP_AGE):
+        with pytest.raises(old.AdaptiveScanProtocolError, match="outcome"):
+            dataclasses.replace(last, result=result).pack()
+    wrong_dwell = 100 if last.requested_dwell_ms != 100 else 20
+    forged = dataclasses.replace(
+        last,
+        requested_dwell_ms=wrong_dwell,
+        valid_end=last.valid_start + wrong_dwell * 10_000,
+        iq_bytes=wrong_dwell * 80_000,
+    )
+    with pytest.raises(old.AdaptiveScanProtocolError, match="queue budget"):
+        dataclasses.replace(plan, maximum_queue_bytes=max(dwells) * 80_000 - 1).validate()
+    with pytest.raises(AdaptiveScanTransportError, match="dwell"):
+        session._validate_visit(forged)
+    for samples in (0, 327_681):
+        if samples > last.requested_dwell_ms * 10_000:
+            continue
+        partial = dataclasses.replace(
+            last,
+            result=old.VisitResult.CANCELLED,
+            valid_end=last.valid_start + samples,
+            iq_bytes=samples * 8,
+        )
+        assert PositionVisit.unpack(partial.pack(), 8) == partial
+
+
+@pytest.mark.parametrize("bad", [(), (20, 100, 20), (19,), (101,), (True,), (20.5,)])
+def test_v8_invalid_dwell_fails_before_acquisition(tmp_path, bad):
+    path = tmp_path / "capture"
+    with pytest.raises(ValueError, match="one per IF"):
+        record_position_scan(
+            "ip:192.168.1.15", "serial", path, frequencies_hz=frequencies(2), dwell_ms=bad
+        )
+    assert not path.exists()
+
+
+def test_v8_archive_verifies_each_dwell_and_rejects_rehashed_wrong_receipt(tmp_path):
+    from pluto_plus.position_scan import DwellScanClient
+
+    @dataclasses.dataclass
+    class Preparation:
+        setup: PositionSetup
+
+    class Owner:
+        def __init__(self, uri, serial, plan, **kwargs):
+            assert kwargs["samples_per_block"] == 200_000
+            self.plan = setup(
+                plan.analysis_digest, frequencies=frequencies(2), version=8, dwells=(20, 100)
+            )
+            self.plan = dataclasses.replace(
+                self.plan, session=plan.session, generation=plan.generation, seed=plan.seed
+            )
+            self.preparation = Preparation(self.plan)
+            self.session = PositionSession(
+                DwellScanClient("fixture"), Socket(), "device", self.plan
+            )
+            kwargs["before_start_hook"](self.preparation)
+
+        def visits(self):
+            for record in sequence_records(self.plan, 2):
+                self.session._validate_visit(record)
+                yield SimpleNamespace(record=record, iq=bytes(record.iq_bytes))
+            self.session.terminal = PositionTerminal(
+                protocol_version=8,
+                session=self.plan.session,
+                generation=self.plan.generation,
+                final_counter=record.valid_end,
+                restore_before=record.valid_end,
+                restore_after=record.valid_end + 1,
+                planned=4,
+                delivered=4,
+                skipped=0,
+                invalid=0,
+                cancelled=0,
+                iq_bytes=19_200_000,
+                state=old.TerminalState.COMPLETED,
+                reason=2,
+                error=0,
+            )
+
+        def close(self):
+            return SimpleNamespace(restoration={"fastlock_inactive": True})
+
+    path = tmp_path / "archive"
+    record_position_scan(
+        "ip:192.168.1.15",
+        "serial",
+        path,
+        frequencies_hz=frequencies(2),
+        dwell_ms=(20, 100),
+        owner_factory=Owner,
+    )
+    report = verify_position_scan(path)
+    assert report["window_samples"] == [200_000, 1_000_000]
+    assert report["complete_by_target"] == {0: 2, 1: 2}
+    assert report["iq_bytes"] == 19_200_000
+    with (path / "visits.bin").open("r+b") as stream:
+        stream.seek(4 + 236 + 8 + 1_600_000 + 4)
+        raw = bytearray(stream.read(236))
+        malformed = bytearray(raw)
+        struct.pack_into("<I", malformed, 120, int(old.VisitResult.SKIP_AGE))
+        stream.seek(-236, 1)
+        stream.write(old._finish(malformed))
+        stream.flush()
+        with pytest.raises(ValueError, match="skipped visit contains IQ"):
+            verify_position_scan(path)
+        struct.pack_into("<I", raw, 228, 20)
+        stream.seek(-236, 1)
+        stream.write(old._finish(raw))
+    with pytest.raises(ValueError, match="receipt dwell"):
+        verify_position_scan(path)
+
+
+def test_v8_firmware_golden_packets_round_trip():
+    directory = Path(__file__).parent / "data" / "ordered-scan-v8"
+    for name, cls in (
+        ("caps", PositionCapabilities),
+        ("setup", PositionSetup),
+        ("visit", PositionVisit),
+        ("terminal", PositionTerminal),
+    ):
+        raw = (directory / f"{name}8.bin").read_bytes()
+        assert cls.unpack(raw, 8).pack() == raw
+    plan = PositionSetup.unpack((directory / "setup8.bin").read_bytes(), 8)
+    assert len(plan.targets) == 48
+    assert [row.dwell_ms for row in plan.targets[:4]] == [20, 100, 37, 100]
+    record = PositionVisit.unpack((directory / "visit8.bin").read_bytes(), 8)
+    assert (record.target, record.requested_dwell_ms, record.iq_bytes) == (47, 100, 8_000_000)
+
+
+def test_v8_negotiation_rejects_v7_before_any_hardware_change():
+    from pluto_plus.position_scan import DwellScanClient
+
+    caps = PositionCapabilities(maximum_targets=48, protocol_version=7)
+    sock = Socket(b"96\n" + caps.pack())
+    with pytest.raises(old.AdaptiveScanProtocolError):
+        PositionRadioOwner.start(
+            "ip:192.168.1.15",
+            "serial",
+            setup(frequencies=frequencies(2), version=8, dwells=100),
+            client_factory=lambda host: DwellScanClient(host, connector=lambda *_: sock),
+            radio_factory=lambda *_: pytest.fail("unexpected RF access"),
+        )
+    assert sock.sent == b"SCANCAPS8 96\n"
+
+
+def test_v8_cli_preserves_frequency_and_dwell_order(monkeypatch, tmp_path):
+    import sys
+
+    from pluto_plus import position_scan_record as recorder
+
+    seen = {}
+
+    def record(*args, **kwargs):
+        seen.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(recorder, "record_position_scan", record)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "scan",
+            "--uri",
+            "ip:192.168.1.15",
+            "--serial",
+            "test",
+            "--output",
+            str(tmp_path),
+            "--if-hz",
+            "1250000000",
+            "--dwell-ms",
+            "20",
+            "--if-hz",
+            "1500000000",
+            "--dwell-ms",
+            "100",
+        ],
+    )
+    recorder.main()
+    assert seen["frequencies_hz"] == (1_250_000_000, 1_500_000_000)
+    assert seen["dwell_ms"] == [20, 100]
+
+
+@pytest.mark.parametrize("version,expected", [(6, 16), (7, 16), (8, 24)])
+def test_position_dma_depth_and_restore(version, expected):
+    from pluto_plus.adaptive_scan_radio import restore_adaptive_scan_radio
+
+    class RecordingRadio(Radio):
+        def configure_kernel_buffers(self, count):
+            calls.append(count)
+            return super().configure_kernel_buffers(count)
+
+    calls = []
+    radio = RecordingRadio("ip:192.168.1.15", "serial")
+    baseline = radio.read_kernel_buffers_count()
+    plan = setup(version=version, dwells=(37, 99) * 12 if version == 8 else None)
+    prepared = prepare_position_scan_radio(
+        radio.identity.uri, "serial", plan, radio_factory=lambda *_: radio
+    )
+    assert prepared.configured_kernel_buffers == expected == radio.read_kernel_buffers_count()
+    restored = restore_adaptive_scan_radio(prepared, radio_factory=lambda *_: radio)
+    assert calls == [expected, baseline]
+    assert restored.observed_kernel_buffers == baseline == radio.read_kernel_buffers_count()
+
+
+def test_v8_rejects_partial_kernel_buffer_allocation_and_restores():
+    class ShortRadio(Radio):
+        def configure_kernel_buffers(self, count):
+            self.kernel_buffers = 16 if count == 24 else count
+            return count
+
+    radio = ShortRadio("ip:192.168.1.15", "serial")
+    baseline = radio.read_kernel_buffers_count()
+    from pluto_plus.errors import RadioConfigurationError
+
+    with pytest.raises(RadioConfigurationError, match="variable-dwell RX kernel buffer count"):
+        prepare_position_scan_radio(
+            radio.identity.uri,
+            "serial",
+            setup(frequencies=frequencies(2), version=8, dwells=(37, 99)),
+            radio_factory=lambda *_: radio,
+        )
+    assert radio.read_kernel_buffers_count() == baseline and not radio.profiles

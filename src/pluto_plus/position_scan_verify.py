@@ -41,15 +41,16 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
     if minimum_sweeps < 1:
         raise ValueError("at least one complete sweep required")
     raw_setup = (path / "setup.bin").read_bytes()
-    if len(raw_setup) not in (1120, 2080):
+    if len(raw_setup) not in (1120, 2080, 2272):
         raise ValueError("invalid setup length")
-    version = 6 if len(raw_setup) == 1120 else 7
-    visit_size = 224 if version == 6 else 232
+    version, visit_size, stride = {1120: (6, 224, 40), 2080: (7, 232, 40), 2272: (8, 236, 44)}[
+        len(raw_setup)
+    ]
     setup = checked(raw_setup, b"SPSQ", len(raw_setup), version)
     target_count, rx_mask = struct.unpack_from("<II", setup, 96)
     if rx_mask != 3 or (version == 6 and target_count != 24) or not 1 <= target_count <= 48:
         raise ValueError("setup target count or RX mask changed")
-    if any(setup[108:112]) or any(setup[144 + 40 * target_count : -4]):
+    if any(setup[108:112]) or any(setup[144 + stride * target_count : -4]):
         raise ValueError("setup reserved bytes changed")
     plan_bytes = (path / "plan.json").read_bytes()
     plan_digest = hashlib.sha256(plan_bytes).digest()
@@ -60,14 +61,41 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
     if not session or not generation:
         raise ValueError("zero session identity")
     rate, bandwidth, duration, dwell, guard = struct.unpack_from("<IIIII", setup, 40)
-    if (rate, bandwidth, duration, dwell, guard) != (10_000_000, 8_000_000, 0, 20, 20):
+    if (rate, bandwidth, duration, guard) != (10_000_000, 8_000_000, 0, 20):
         raise ValueError("setup geometry changed")
-    expected_schema = "spf.position-plan/v1" if version == 6 else "spf.variable-scan-plan/v1"
+    dwells = (
+        [struct.unpack_from("<I", setup, 144 + i * stride + 40)[0] for i in range(target_count)]
+        if version == 8
+        else [20] * target_count
+    )
+    if any(not 20 <= v <= 100 for v in dwells) or max(dwells) != dwell:
+        raise ValueError("setup dwell changed")
+    if version == 8 and (
+        plan.get("dwell_ms") != dwells
+        or plan.get("window_samples") != [v * 10_000 for v in dwells]
+        or plan.get("guard_samples") != 200_000
+        or plan.get("source_rate_hz") != rate
+        or plan.get("bandwidth_hz") != bandwidth
+        or plan.get("rx_mask") != rx_mask
+    ):
+        raise ValueError("stored plan dwell differs from wire setup")
+    if version == 8 and (
+        struct.unpack_from("<I", setup, 60)[0] < sum(dwells) + guard * target_count
+        or struct.unpack_from("<I", setup, 68)[0] < max(dwells) + guard
+    ):
+        raise ValueError("setup geometry changed")
+    expected_schema = {
+        6: "spf.position-plan/v1",
+        7: "spf.variable-scan-plan/v1",
+        8: "spf.variable-dwell-plan/v1",
+    }[version]
     if plan.get("schema") != expected_schema or len(plan["frequencies_hz"]) != target_count:
         raise ValueError("stored plan schema or length differs from prepared setup")
     targets = []
     for i in range(target_count):
-        target, slot, hz, weight, crc, image = struct.unpack_from("<IIQII16s", setup, 144 + i * 40)
+        target, slot, hz, weight, crc, image = struct.unpack_from(
+            "<IIQII16s", setup, 144 + i * stride
+        )
         if (
             (target, slot, weight) != (i, i % 8, 1)
             or hz != plan["frequencies_hz"][i]
@@ -115,7 +143,7 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
             if len(count_raw) != 8:
                 raise ValueError("truncated IQ length")
             count = struct.unpack("<Q", count_raw)[0]
-            if count > 1_600_000:
+            if count > max(dwells) * 80_000:
                 raise ValueError("unbounded IQ count")
             if size == 128:
                 if any(raw[120:124]):
@@ -133,7 +161,7 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
             loaded, recall, sweep, slot_gen, verified, original_crc, rxmask, digest = (
                 struct.unpack_from("<QQQQQII32s", raw, 140)
             )
-            if version == 7:
+            if version >= 7:
                 high, announced = struct.unpack_from("<II", raw, 220)
                 if announced != target_count or (high << 32 | eligible) != 1 << (
                     visits % target_count
@@ -154,13 +182,18 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
                 raise ValueError("visit geometry changed")
             if not before <= loaded <= recall <= after <= start <= end:
                 raise ValueError("transition counters regressed")
-            if end - start > 200_000 or count != iq_bytes or count != (end - start) * 8:
+            samples = dwells[target] * 10_000
+            if version == 8 and struct.unpack_from("<I", raw, 228)[0] != dwells[target]:
+                raise ValueError("receipt dwell differs from selected IF")
+            if end - start > samples or count != iq_bytes or count != (end - start) * 8:
                 raise ValueError("IQ support or byte count changed")
+            if version == 8 and result in (2, 3) and count:
+                raise ValueError("skipped visit contains IQ")
             if previous_end is not None and before < previous_end:
                 raise ValueError("source counter intervals overlap")
             if result == 1:  # COMPLETE in the published VisitResult enum.
                 if (
-                    end - start != 200_000
+                    end - start != samples
                     or start < max(selected, after) + 200_000
                     or missing
                     or abs(verified - hz) > 2
@@ -263,7 +296,16 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
     return {
         "schema": "spf.position-verification/v1"
         if version == 6
-        else "spf.variable-scan-verification/v1",
+        else (
+            "spf.variable-dwell-verification/v1"
+            if version == 8
+            else "spf.variable-scan-verification/v1"
+        ),
+        **(
+            {"dwell_ms": dwells, "window_samples": [v * 10_000 for v in dwells]}
+            if version == 8
+            else {}
+        ),
         "target_count": target_count,
         "verified": True,
         "physical_signature_verified": False,

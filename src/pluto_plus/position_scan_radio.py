@@ -22,7 +22,10 @@ from .errors import RadioConfigurationError
 from .models import GainMode
 from .persistent_hop import require_physical_lan_uri
 from .position_scan import (
+    DWELL_VERSION,
     VARIABLE_VERSION,
+    VERSION,
+    DwellScanClient,
     PositionClient,
     PositionControl,
     PositionSession,
@@ -30,6 +33,8 @@ from .position_scan import (
     PositionStatus,
     VariableScanClient,
 )
+
+DWELL_SCAN_KERNEL_BUFFERS = 24
 
 
 def _ordinary_v7_tune(radio: AdaptiveScanRadio, frequency_hz: int) -> int:
@@ -97,11 +102,22 @@ def prepare_position_scan_radio(
             GainMode.MANUAL,
         ) * len(configured.channels):
             raise RadioConfigurationError("ordered scan geometry did not read back exactly")
-        configured_buffers = radio.configure_kernel_buffers(ADAPTIVE_SCAN_KERNEL_BUFFERS)
+        requested_buffers = (
+            DWELL_SCAN_KERNEL_BUFFERS
+            if setup.protocol_version == DWELL_VERSION
+            else ADAPTIVE_SCAN_KERNEL_BUFFERS
+        )
+        configured_buffers = radio.configure_kernel_buffers(requested_buffers)
+        if setup.protocol_version == DWELL_VERSION and (
+            configured_buffers != requested_buffers
+            or radio.read_kernel_buffers_count() != requested_buffers
+        ):
+            raise RadioConfigurationError("variable-dwell RX kernel buffer count did not read back")
+
         targets = []
         words = []
         for target in setup.targets:
-            if setup.protocol_version == VARIABLE_VERSION:
+            if setup.protocol_version >= VARIABLE_VERSION:
                 _calibrate_v7_lo(radio, target.frequency_hz)
             else:
                 radio.write_center_frequency_bufferless(target.frequency_hz)
@@ -122,7 +138,7 @@ def prepare_position_scan_radio(
             targets.append(dataclasses.replace(target, profile_image=image, profile_crc32=crc))
             words.append(saved)
         first_hz = setup.targets[0].frequency_hz
-        if setup.protocol_version == VARIABLE_VERSION:
+        if setup.protocol_version >= VARIABLE_VERSION:
             _ordinary_v7_tune(radio, first_hz)
         else:
             last_hz = setup.targets[-1].frequency_hz
@@ -223,13 +239,15 @@ class PositionRadioOwner:
         radio_factory: RadioFactory | None = None,
         client_factory: Callable[[str], PositionClient] | None = None,
         before_start_hook: Callable[[AdaptiveScanRadioPreparation], None] | None = None,
-        samples_per_block: int = 100_000,
+        samples_per_block: int | None = None,
     ) -> PositionRadioOwner:
         selected = require_physical_lan_uri(uri)
         if client_factory is None:
-            client_factory = (
-                VariableScanClient if setup.protocol_version == VARIABLE_VERSION else PositionClient
-            )
+            client_factory = {
+                VERSION: PositionClient,
+                VARIABLE_VERSION: VariableScanClient,
+                DWELL_VERSION: DwellScanClient,
+            }[setup.protocol_version]
         client = client_factory(selected.removeprefix("ip:"))
         client.capabilities()
         setup.validate()

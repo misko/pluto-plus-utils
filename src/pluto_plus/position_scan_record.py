@@ -11,12 +11,18 @@ import os
 import secrets
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from threading import Timer
 from typing import Any
 
-from .position_scan import VARIABLE_VERSION, VERSION, build_position_setup
+from .position_scan import (
+    DWELL_VERSION,
+    VARIABLE_VERSION,
+    VERSION,
+    build_position_setup,
+    expand_dwell_ms,
+)
 from .position_scan_radio import PositionRadioOwner
 from .radio_lock import acquire_radio_lock
 
@@ -56,6 +62,7 @@ def _record_position_scan(
     output: Path,
     *,
     frequencies_hz: tuple[int, ...] | None = None,
+    dwell_ms: int | Sequence[int] | None = None,
     duration: float = 60,
     gain_db: float = 40,
     before_start_hook: Callable[[Any], None] | None = None,
@@ -69,6 +76,10 @@ def _record_position_scan(
         raise ValueError("recording cannot write beneath QNAP")
     version = VERSION if frequencies_hz is None else VARIABLE_VERSION
     frequencies = FREQUENCIES if frequencies_hz is None else frequencies_hz
+    dwells = None
+    if dwell_ms is not None:
+        version = DWELL_VERSION
+        dwells = expand_dwell_ms(dwell_ms, len(frequencies))
     plan = {
         "schema": "spf.position-plan/v1",
         "frequencies_hz": frequencies,
@@ -81,12 +92,18 @@ def _record_position_scan(
         "rf_mapping_authority": "hypothesis",
         "analysis_path": "interior-position",
     }
-    if version == VARIABLE_VERSION:
+    if version >= VARIABLE_VERSION:
         plan.update(
             schema="spf.variable-scan-plan/v1",
             analysis_path="raw-iq",
             rf_mapping_authority="user-if",
             target_labels=[f"if-{i}" for i in range(len(frequencies))],
+        )
+    if dwells is not None:
+        plan.update(
+            schema="spf.variable-dwell-plan/v1",
+            dwell_ms=dwells,
+            window_samples=[value * 10_000 for value in dwells],
         )
     plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
     setup = build_position_setup(
@@ -95,6 +112,7 @@ def _record_position_scan(
         seed=secrets.randbits(32) or 1,
         frequencies_hz=frequencies,
         protocol_version=version,
+        dwell_ms=dwells,
         analysis_digest=hashlib.sha256(plan_bytes).digest(),
     )
     output.mkdir(parents=True, exist_ok=False)
@@ -102,7 +120,11 @@ def _record_position_scan(
     report: dict[str, Any] = {
         "schema": "spf.position-capture/v1"
         if version == VERSION
-        else "spf.variable-scan-capture/v1",
+        else (
+            "spf.variable-dwell-capture/v1"
+            if dwells is not None
+            else "spf.variable-scan-capture/v1"
+        ),
         "uri": uri,
         "serial": serial,
         "duration_requested_s": duration,
@@ -123,8 +145,8 @@ def _record_position_scan(
             before_start_hook(preparation)
 
     try:
-        # At 10 MS/s a single full 20 ms dual-RX visit fits a 200k-sample DMA block.
-        options = {"samples_per_block": 200_000} if version == VARIABLE_VERSION else {}
+        # Keep a 20 ms DMA block; long visits span consecutive blocks on device.
+        options = {"samples_per_block": 200_000} if version >= VARIABLE_VERSION else {}
         owner = owner_factory(
             uri, serial, setup, gain_db=gain_db, before_start_hook=prepared, **options
         )
@@ -207,13 +229,14 @@ def record_position_scan(
     serial: str,
     output: Path,
     *,
+    dwell_ms: int | Sequence[int] | None = None,
     after_close_hook: Callable[[], None] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Hold the same station lock through preparation, capture and restoration."""
     with acquire_radio_lock(serial):
         try:
-            return _record_position_scan(uri, serial, output, **kwargs)
+            return _record_position_scan(uri, serial, output, dwell_ms=dwell_ms, **kwargs)
         finally:
             if after_close_hook is not None:
                 try:
@@ -241,6 +264,16 @@ def main() -> None:
         type=int,
         help="Ordered IF in Hz. Repeat 1–48 times for v7. Omit for the v6 station plan.",
     )
+    parser.add_argument(
+        "--dwell-ms",
+        action="append",
+        type=int,
+        metavar="MS",
+        help=(
+            "Valid IQ window in whole ms (20–100). Supply once for all IFs or once per IF "
+            "in list order. Selects v8."
+        ),
+    )
     args = parser.parse_args()
     report = record_position_scan(
         args.uri,
@@ -249,6 +282,7 @@ def main() -> None:
         duration=args.duration,
         gain_db=args.gain_db,
         frequencies_hz=tuple(args.if_hz) if args.if_hz is not None else None,
+        dwell_ms=args.dwell_ms,
     )
     print(json.dumps(report, indent=2))
 
