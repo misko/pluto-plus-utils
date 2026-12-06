@@ -34,6 +34,8 @@ from .position_scan import (
     VariableScanClient,
 )
 
+DWELL_SCAN_KERNEL_BUFFERS = 24
+
 
 def _ordinary_v7_tune(radio: AdaptiveScanRadio, frequency_hz: int) -> int:
     radio.write_center_frequency_bufferless(frequency_hz)
@@ -100,7 +102,18 @@ def prepare_position_scan_radio(
             GainMode.MANUAL,
         ) * len(configured.channels):
             raise RadioConfigurationError("ordered scan geometry did not read back exactly")
-        configured_buffers = radio.configure_kernel_buffers(ADAPTIVE_SCAN_KERNEL_BUFFERS)
+        requested_buffers = (
+            DWELL_SCAN_KERNEL_BUFFERS
+            if setup.protocol_version == DWELL_VERSION
+            else ADAPTIVE_SCAN_KERNEL_BUFFERS
+        )
+        configured_buffers = radio.configure_kernel_buffers(requested_buffers)
+        if setup.protocol_version == DWELL_VERSION and (
+            configured_buffers != requested_buffers
+            or radio.read_kernel_buffers_count() != requested_buffers
+        ):
+            raise RadioConfigurationError("variable-dwell RX kernel buffer count did not read back")
+
         targets = []
         words = []
         for target in setup.targets:

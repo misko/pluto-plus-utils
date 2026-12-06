@@ -110,4 +110,7 @@ The host negotiates `SCANCAPS8` before radio preparation. It includes
 receipt against the selected IF's dwell, and verifies the counter span and
 payload size for each COMPLETE window. At 10 MS/s one 200,000-sample DMA block
 covers 20 ms. The device assembles longer windows across consecutive blocks.
+The v8 recorder requests 24 blocks (38.4 MB dual RX), reads the configuration
+back and restores the prior count on close. This gives the device room to retain
+a long visit for Ethernet delivery while reserving the following visits.
 Omitting `--dwell-ms` retains v7 for explicit IFs and v6 for the station plan.

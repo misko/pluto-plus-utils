@@ -881,3 +881,45 @@ def test_v8_cli_preserves_frequency_and_dwell_order(monkeypatch, tmp_path):
     recorder.main()
     assert seen["frequencies_hz"] == (1_250_000_000, 1_500_000_000)
     assert seen["dwell_ms"] == [20, 100]
+
+
+@pytest.mark.parametrize("version,expected", [(6, 16), (7, 16), (8, 24)])
+def test_position_dma_depth_and_restore(version, expected):
+    from pluto_plus.adaptive_scan_radio import restore_adaptive_scan_radio
+
+    class RecordingRadio(Radio):
+        def configure_kernel_buffers(self, count):
+            calls.append(count)
+            return super().configure_kernel_buffers(count)
+
+    calls = []
+    radio = RecordingRadio("ip:192.168.1.15", "serial")
+    baseline = radio.read_kernel_buffers_count()
+    plan = setup(version=version, dwells=(37, 99) * 12 if version == 8 else None)
+    prepared = prepare_position_scan_radio(
+        radio.identity.uri, "serial", plan, radio_factory=lambda *_: radio
+    )
+    assert prepared.configured_kernel_buffers == expected == radio.read_kernel_buffers_count()
+    restored = restore_adaptive_scan_radio(prepared, radio_factory=lambda *_: radio)
+    assert calls == [expected, baseline]
+    assert restored.observed_kernel_buffers == baseline == radio.read_kernel_buffers_count()
+
+
+def test_v8_rejects_partial_kernel_buffer_allocation_and_restores():
+    class ShortRadio(Radio):
+        def configure_kernel_buffers(self, count):
+            self.kernel_buffers = 16 if count == 24 else count
+            return count
+
+    radio = ShortRadio("ip:192.168.1.15", "serial")
+    baseline = radio.read_kernel_buffers_count()
+    from pluto_plus.errors import RadioConfigurationError
+
+    with pytest.raises(RadioConfigurationError, match="variable-dwell RX kernel buffer count"):
+        prepare_position_scan_radio(
+            radio.identity.uri,
+            "serial",
+            setup(frequencies=frequencies(2), version=8, dwells=(37, 99)),
+            radio_factory=lambda *_: radio,
+        )
+    assert radio.read_kernel_buffers_count() == baseline and not radio.profiles
