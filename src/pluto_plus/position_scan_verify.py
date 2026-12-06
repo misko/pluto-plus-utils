@@ -1,4 +1,4 @@
-"""Independent saved v6 IQ checker: stdlib structs, never the acquisition codec."""
+"""Independent saved ordered-scan IQ checker: stdlib structs, never the acquisition codec."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any
 
 
-def checked(raw: bytes, magic: bytes, size: int) -> bytes:
-    if len(raw) != size or struct.unpack_from("<4sHHI", raw) != (magic, 6, size, 0xFF):
+def checked(raw: bytes, magic: bytes, size: int, version: int = 6) -> bytes:
+    if len(raw) != size or struct.unpack_from("<4sHHI", raw) != (magic, version, size, 0xFF):
         raise ValueError("wire identity or size changed")
     if zlib.crc32(raw[:-4]) & 0xFFFF_FFFF != struct.unpack_from("<I", raw, size - 4)[0]:
         raise ValueError("wire CRC mismatch")
@@ -40,8 +40,16 @@ def distribution(values: list[int]) -> dict[str, Any]:
 def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, Any]:
     if minimum_sweeps < 1:
         raise ValueError("at least one complete sweep required")
-    setup = checked((path / "setup.bin").read_bytes(), b"SPSQ", 1120)
-    if any(setup[108:112]) or any(setup[1104:1116]):
+    raw_setup = (path / "setup.bin").read_bytes()
+    if len(raw_setup) not in (1120, 2080):
+        raise ValueError("invalid setup length")
+    version = 6 if len(raw_setup) == 1120 else 7
+    visit_size = 224 if version == 6 else 232
+    setup = checked(raw_setup, b"SPSQ", len(raw_setup), version)
+    target_count, rx_mask = struct.unpack_from("<II", setup, 96)
+    if rx_mask != 3 or (version == 6 and target_count != 24) or not 1 <= target_count <= 48:
+        raise ValueError("setup target count or RX mask changed")
+    if any(setup[108:112]) or any(setup[144 + 40 * target_count : -4]):
         raise ValueError("setup reserved bytes changed")
     plan_bytes = (path / "plan.json").read_bytes()
     plan_digest = hashlib.sha256(plan_bytes).digest()
@@ -54,10 +62,11 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
     rate, bandwidth, duration, dwell, guard = struct.unpack_from("<IIIII", setup, 40)
     if (rate, bandwidth, duration, dwell, guard) != (10_000_000, 8_000_000, 0, 20, 20):
         raise ValueError("setup geometry changed")
-    if struct.unpack_from("<II", setup, 96) != (24, 3):
-        raise ValueError("setup target count or RX mask changed")
+    expected_schema = "spf.position-plan/v1" if version == 6 else "spf.variable-scan-plan/v1"
+    if plan.get("schema") != expected_schema or len(plan["frequencies_hz"]) != target_count:
+        raise ValueError("stored plan schema or length differs from prepared setup")
     targets = []
-    for i in range(24):
+    for i in range(target_count):
         target, slot, hz, weight, crc, image = struct.unpack_from("<IIQII16s", setup, 144 + i * 40)
         if (
             (target, slot, weight) != (i, i % 8, 1)
@@ -75,6 +84,7 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
     counts: Counter[int] = Counter()
     target_counts: Counter[int] = Counter()
     slot_generations = [1] * 8
+    slot_targets = list(range(8))
     previous_end = None
     starts: dict[int, int] = {}
     metrics: dict[str, list[int]] = {
@@ -96,9 +106,11 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
             if len(prefix) != 4:
                 raise ValueError("truncated record length")
             size = struct.unpack("<I", prefix)[0]
-            if size not in (224, 128):
+            if size not in (visit_size, 128):
                 raise ValueError("unexpected record size")
-            raw = checked(stream.read(size), b"SPVR" if size == 224 else b"SPFT", size)
+            raw = checked(
+                stream.read(size), b"SPVR" if size == visit_size else b"SPFT", size, version
+            )
             count_raw = stream.read(8)
             if len(count_raw) != 8:
                 raise ValueError("truncated IQ length")
@@ -121,13 +133,19 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
             loaded, recall, sweep, slot_gen, verified, original_crc, rxmask, digest = (
                 struct.unpack_from("<QQQQQII32s", raw, 140)
             )
+            if version == 7:
+                high, announced = struct.unpack_from("<II", raw, 220)
+                if announced != target_count or (high << 32 | eligible) != 1 << (
+                    visits % target_count
+                ):
+                    raise ValueError("eligible target mask or receipt plan size changed")
             if (sid, gen, visit, sweep, target, slot) != (
                 session,
                 generation,
                 visits,
-                visits // 24,
-                visits % 24,
-                visits % 8,
+                visits // target_count,
+                visits % target_count,
+                (visits % target_count) % 8,
             ):
                 raise ValueError("visit identity/order changed")
             if digest != plan_digest or hz != targets[target][0]:
@@ -148,7 +166,7 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
                     or abs(verified - hz) > 2
                     or original_crc != targets[target][1]
                     or not post_crc
-                    or slot_gen != slot_generations[slot] + int(visit >= 8)
+                    or slot_gen != slot_generations[slot] + int(slot_targets[slot] != target)
                 ):
                     raise ValueError("complete IQ lacks verified tuning, generation or guard")
                 target_counts[target] += 1
@@ -159,14 +177,15 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
                     metrics["gap"].append(start - previous_end)
                 if visit - 1 in starts:
                     metrics["window_start_spacing"].append(start - starts[visit - 1])
-                if target % 3 == 2 and visit - 2 in starts:
+                if version == 6 and target % 3 == 2 and visit - 2 in starts:
                     metrics["x_to_z"].append(start - starts[visit - 2])
-                if visit - 24 in starts:
-                    metrics["revisit"].append(start - starts[visit - 24])
+                if visit - target_count in starts:
+                    metrics["revisit"].append(start - starts[visit - target_count])
                 starts[visit] = start
-                starts.pop(visit - 25, None)
+                starts.pop(visit - target_count - 1, None)
             if slot_gen:
                 slot_generations[slot] = slot_gen
+                slot_targets[slot] = target
             iq_offset = stream.tell()
             iq = stream.read(count)
             saved = json.loads(hashes.readline())
@@ -239,10 +258,13 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
     }.items():
         if not isinstance(summary, dict) or summary.get(key) != expected:
             raise ValueError("capture terminal summary disagrees with binary terminal")
-    if any(target_counts[i] < minimum_sweeps for i in range(24)):
-        raise ValueError("not enough independently verified complete visits at all 24 targets")
+    if any(target_counts[i] < minimum_sweeps for i in range(target_count)):
+        raise ValueError("not enough independently verified complete visits at every target")
     return {
-        "schema": "spf.position-verification/v1",
+        "schema": "spf.position-verification/v1"
+        if version == 6
+        else "spf.variable-scan-verification/v1",
+        "target_count": target_count,
         "verified": True,
         "physical_signature_verified": False,
         "visits": visits,

@@ -4,6 +4,7 @@ import dataclasses
 import json
 import struct
 import zlib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from pluto_plus.position_scan import (
     PositionSetup,
     PositionTerminal,
     PositionVisit,
+    VariableScanClient,
     build_position_setup,
 )
 from pluto_plus.position_scan_radio import PositionRadioOwner, prepare_position_scan_radio
@@ -51,9 +53,14 @@ def test_recorder_holds_station_lock_and_cleanup_runs_on_start_failure(tmp_path)
     assert json.loads((output / "capture.json").read_text())["error"]
 
 
-def setup(digest=b"a" * 32):
+def setup(digest=b"a" * 32, *, frequencies=FREQUENCIES, version=6):
     value = build_position_setup(
-        session=1, generation=2, seed=3, frequencies_hz=FREQUENCIES, analysis_digest=digest
+        session=1,
+        generation=2,
+        seed=3,
+        frequencies_hz=frequencies,
+        analysis_digest=digest,
+        protocol_version=version,
     )
     return dataclasses.replace(
         value,
@@ -111,13 +118,16 @@ def test_failed_device_terminal_preserves_evidence_and_restores(tmp_path):
     assert (output / "visits.bin").stat().st_size == 140
 
 
-def visit(sequence=0, plan=None):
+def visit(sequence=0, plan=None, slot_generation=None):
     plan = plan or setup()
-    target = plan.targets[sequence % 24]
+    n = len(plan.targets)
+    target = plan.targets[sequence % n]
     start = (1 << 32) - 100_000 + sequence * 450_000
     return PositionVisit(
         session=plan.session,
         generation=plan.generation,
+        protocol_version=plan.protocol_version,
+        target_count=n,
         visit=sequence,
         selection_counter=start - 220_000,
         transition_before=start - 220_000,
@@ -135,12 +145,12 @@ def visit(sequence=0, plan=None):
         target=target.channel,
         profile=target.profile,
         result=old.VisitResult.COMPLETE,
-        eligible_mask=0xFF_FFFF,
+        eligible_mask=(1 << target.channel) if plan.protocol_version == 7 else 0xFF_FFFF,
         effective_weight=65536,
         profile_crc32=123,
         original_profile_crc32=target.profile_crc32,
-        slot_generation=sequence // 8 + 1,
-        sweep=sequence // 24,
+        slot_generation=sequence // 8 + 1 if slot_generation is None else slot_generation,
+        sweep=sequence // n,
         plan_digest=plan.analysis_digest,
     )
 
@@ -314,3 +324,231 @@ def test_saved_iq_independent_verifier_rejects_rehashed_mislabel(tmp_path, guard
         stream.write(raw)
     with pytest.raises(ValueError, match="identity/order"):
         verify_position_scan(output)
+
+
+def frequencies(count):
+    return tuple(1_100_000_000 + 1_000_000 * i for i in range(count))
+
+
+def sequence_records(plan, sweeps):
+    # Mirror a radio with the first eight targets resident. Compute the fixture
+    # mapping independently and carry it across partial wraps.
+    resident = list(range(8))
+    generations = [1] * 8
+    for i in range(len(plan.targets) * sweeps):
+        target = plan.targets[i % len(plan.targets)]
+        slot = target.profile
+        if resident[slot] != target.channel:
+            generations[slot] += 1
+            resident[slot] = target.channel
+        yield visit(i, plan, generations[slot])
+
+
+@pytest.mark.parametrize("count", [1, 2, 7, 8, 9, 21, 24, 32, 33, 48])
+def test_variable_counts_and_generation_skip_replacement(count):
+    plan = setup(frequencies=frequencies(count), version=7)
+    raw = plan.pack()
+    assert len(raw) == 2080
+    assert struct.unpack_from("<I", raw, 96)[0] == count
+    assert not any(raw[144 + count * 40 : 2076])
+    assert PositionSetup.unpack(raw, 7) == plan
+    with pytest.raises(old.AdaptiveScanProtocolError):
+        PositionSetup.unpack(raw, 6)
+    session = PositionSession(VariableScanClient("fixture"), Socket(), "device", plan)
+    for record in sequence_records(plan, 3):
+        data = record.pack()
+        assert len(data) == 232
+        assert struct.unpack_from("<II", data, 220) == (record.eligible_mask >> 32, count)
+        parsed = PositionVisit.unpack(data, 7)
+        assert parsed == record
+        session._validate_visit(parsed)
+    if count <= 8:
+        assert session._slot_generations == [1] * 8
+
+
+def test_single_if_releases_fastlock_and_prepares_only_the_active_slot():
+    radio = Radio("ip:192.168.1.15", "serial")
+    preparation = prepare_position_scan_radio(
+        "ip:192.168.1.15",
+        "serial",
+        setup(frequencies=frequencies(1), version=7),
+        radio_factory=lambda *_: radio,
+    )
+    assert len(preparation.profile_words) == 1 and radio.active is None
+    assert PositionSetup.unpack(preparation.setup.pack(), 7) == preparation.setup
+
+
+def test_variable_plan_negotiation_and_wire_rejections():
+    plan = setup(frequencies=frequencies(48), version=7)
+    caps = PositionCapabilities(protocol_version=7, maximum_targets=48)
+    assert PositionCapabilities.unpack(caps.pack(), 7) == caps
+    with pytest.raises(old.AdaptiveScanProtocolError):
+        PositionCapabilities.unpack(caps.pack())
+    for invalid in (0, 49):
+        with pytest.raises(ValueError):
+            setup(frequencies=frequencies(invalid), version=7)
+    for n in (1, 21, 48):
+        with pytest.raises(ValueError):
+            setup(frequencies=frequencies(n))
+    first = next(sequence_records(plan, 1))
+    with pytest.raises(old.AdaptiveScanProtocolError, match="identity"):
+        dataclasses.replace(first, eligible_mask=1 << 32).pack()
+    altered = bytearray(setup(frequencies=frequencies(21), version=7).pack())
+    altered[144 + 21 * 40] = 1
+    with pytest.raises(old.AdaptiveScanProtocolError, match="reserved"):
+        PositionSetup.unpack(old._finish(altered), 7)
+    unknown = VariableScanClient("fixture", connector=lambda *_: Socket(b"-38\n"))
+    with pytest.raises(AdaptiveScanTransportError):
+        PositionRadioOwner.start(
+            "ip:192.168.1.15",
+            "serial",
+            plan,
+            client_factory=lambda _: unknown,
+            radio_factory=lambda *_: pytest.fail("mutated unsupported peer"),
+        )
+    conn = Socket(b"96\n" + caps.pack())
+    assert VariableScanClient("fixture", connector=lambda *_: conn).capabilities() == caps
+    assert conn.sent == b"SCANCAPS7 96\n"
+
+
+def test_saved_variable_high_mask_and_generations(tmp_path):
+    @dataclasses.dataclass
+    class Preparation:
+        setup: PositionSetup
+
+    class Owner:
+        def __init__(self, uri, serial, plan, **kwargs):
+            assert kwargs["samples_per_block"] == 200_000
+            self.plan = dataclasses.replace(
+                plan, targets=setup(frequencies=frequencies(33), version=7).targets
+            )
+            self.preparation = Preparation(self.plan)
+            kwargs["before_start_hook"](self.preparation)
+            self.session = SimpleNamespace(terminal=None)
+
+        def visits(self):
+            iq = bytes(1_600_000)
+            for record in sequence_records(self.plan, 2):
+                yield SimpleNamespace(record=record, iq=iq)
+            self.session.terminal = PositionTerminal(
+                protocol_version=7,
+                session=self.plan.session,
+                generation=self.plan.generation,
+                final_counter=record.valid_end,
+                restore_before=record.valid_end,
+                restore_after=record.valid_end + 1,
+                planned=66,
+                delivered=66,
+                skipped=0,
+                invalid=0,
+                cancelled=0,
+                iq_bytes=66 * len(iq),
+                state=old.TerminalState.COMPLETED,
+                reason=2,
+                error=0,
+            )
+
+        def close(self):
+            return SimpleNamespace(restoration={"fastlock_inactive": True})
+
+    path = tmp_path / "scan"
+    record_position_scan(
+        "ip:192.168.1.15", "serial", path, frequencies_hz=frequencies(33), owner_factory=Owner
+    )
+    checked = verify_position_scan(path)
+    assert checked["complete_by_target"] == dict.fromkeys(range(33), 2)
+    assert checked["timing"]["revisit"]["count"] == 33
+    with (path / "visits.bin").open("r+b") as records:
+        address = 32 * (4 + 232 + 8 + 1_600_000) + 4
+        records.seek(address)
+        damaged = bytearray(records.read(232))
+        struct.pack_into("<I", damaged, 220, 0)
+        records.seek(address)
+        records.write(old._finish(damaged))
+    with pytest.raises(ValueError, match="mask"):
+        verify_position_scan(path)
+
+
+def test_variable_status_control_terminal_stream():
+    from pluto_plus.continuous_scan import ContinuousState
+    from pluto_plus.position_scan import PositionControl, PositionStatus
+
+    plan = setup(version=7, frequencies=frequencies(1))
+    rec = next(sequence_records(plan, 1))
+    terminal = PositionTerminal(
+        session=1,
+        generation=2,
+        final_counter=rec.valid_end,
+        restore_before=rec.valid_end,
+        restore_after=rec.valid_end + 1,
+        planned=1,
+        delivered=1,
+        skipped=0,
+        invalid=0,
+        cancelled=0,
+        iq_bytes=1_600_000,
+        state=old.TerminalState.COMPLETED,
+        reason=2,
+        error=0,
+        protocol_version=7,
+    )
+    response = (
+        b"0\n232\n"
+        + rec.pack()
+        + b"1600000\n"
+        + bytes(1_600_000)
+        + b"128\n"
+        + terminal.pack()
+        + b"0\n"
+    )
+    conn = Socket(response)
+    client = VariableScanClient("fixture", connector=lambda *_: conn)
+    session = client.start(plan)
+    assert [v.record for v in session.visits()] == [rec] and session.terminal == terminal
+    assert (
+        conn.sent
+        == b"OPENM cf-ad9361-lpc 100000 0000000f 2080\n" + plan.pack() + b"READSCAN cf-ad9361-lpc\n"
+    )
+
+    ctrl = PositionControl(7, 1, 2, False, 7)
+    status = PositionStatus(
+        request=7,
+        session=1,
+        generation=2,
+        planned=50,
+        delivered=48,
+        counter=1000,
+        valid_start=1,
+        valid_end=500,
+        sweep=1,
+        state=ContinuousState.RUNNING,
+        target=40,
+        queued_visits=0,
+        error=0,
+        terminal_state=0,
+        reason=0,
+        restore_after=0,
+        restored_flags=0,
+        protocol_version=7,
+    )
+    assert PositionStatus.unpack(status.pack(), 7) == status
+    assert PositionControl.unpack(ctrl.pack(), 7) == ctrl
+    for command, stop in (("SCANSTATUS7", False), ("SCANSTOP7", True)):
+        conn = Socket(b"128\n" + status.pack())
+        client = VariableScanClient("fixture", connector=lambda *_, conn=conn: conn)
+        assert client.control("adc", ctrl, stop=stop) == status
+        assert conn.sent == f"{command} adc 48\n".encode() + ctrl.pack()
+
+
+def test_v7_firmware_golden_frames_round_trip_without_byte_changes():
+    # These packets come from the iiOD C session harness on an actual 48-target plan.
+    directory = Path(__file__).parent / "data" / "ordered-scan-v7"
+    raw = (directory / "setup7.bin").read_bytes()
+    plan = PositionSetup.unpack(raw, 7)
+    assert len(plan.targets) == 48 and plan.pack() == raw
+    raw = (directory / "visit7.bin").read_bytes()
+    record = PositionVisit.unpack(raw, 7)
+    assert record.target == 47 and record.eligible_mask == 1 << 47 and record.pack() == raw
+    raw = (directory / "terminal7.bin").read_bytes()
+    terminal = PositionTerminal.unpack(raw, 7)
+    assert terminal.planned == 97 and terminal.pack() == raw

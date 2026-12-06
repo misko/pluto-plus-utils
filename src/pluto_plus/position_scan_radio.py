@@ -1,4 +1,4 @@
-"""Prepare 24 immutable RX images and own one negotiated v6 session."""
+"""Prepare immutable RX profiles and own one negotiated ordered scan session."""
 
 from __future__ import annotations
 
@@ -21,11 +21,13 @@ from .errors import RadioConfigurationError
 from .models import GainMode
 from .persistent_hop import require_physical_lan_uri
 from .position_scan import (
+    VARIABLE_VERSION,
     PositionClient,
     PositionControl,
     PositionSession,
     PositionSetup,
     PositionStatus,
+    VariableScanClient,
 )
 
 
@@ -53,7 +55,7 @@ def prepare_position_scan_radio(
         original = radio.read_receiver_settings_readback()
         buffers = radio.read_kernel_buffers_count()
         if radio.read_active_rx_fastlock_profile() is not None:
-            raise RadioConfigurationError("v6 preparation found active Fast Lock")
+            raise RadioConfigurationError("ordered scan preparation found active Fast Lock")
         configured = radio.configure_adaptive_scan_geometry(
             sample_rate_hz=setup.source_rate_hz,
             rf_bandwidth_hz=setup.analog_bandwidth_hz,
@@ -63,7 +65,7 @@ def prepare_position_scan_radio(
         if configured.sample_rate_hz != setup.source_rate_hz or configured.gain_modes != (
             GainMode.MANUAL,
         ) * len(configured.channels):
-            raise RadioConfigurationError("v6 geometry did not read back exactly")
+            raise RadioConfigurationError("ordered scan geometry did not read back exactly")
         configured_buffers = radio.configure_kernel_buffers(ADAPTIVE_SCAN_KERNEL_BUFFERS)
         targets = []
         words = []
@@ -72,28 +74,34 @@ def prepare_position_scan_radio(
             # Clock-framework getters round differently from the profile
             # decoder. The kernel separately enforces its tighter 2 Hz bound.
             if abs(round(radio.read_center_frequency()) - target.frequency_hz) > 4:
-                raise RadioConfigurationError("v6 LO did not read back exactly")
+                raise RadioConfigurationError("ordered scan LO did not read back exactly")
             saved = radio.store_rx_fastlock_profile(target.profile)
             if len(saved) != 16 or radio.save_rx_fastlock_profile(target.profile) != saved:
-                raise RadioConfigurationError("v6 profile save changed")
+                raise RadioConfigurationError("ordered scan profile save changed")
             radio.recall_rx_fastlock_profile(target.profile)
             if radio.read_active_rx_fastlock_profile() != target.profile:
-                raise RadioConfigurationError("v6 calibration recall was not attested")
+                raise RadioConfigurationError("ordered scan calibration recall was not attested")
             image = bytes(saved)
             crc = zlib.crc32(image) & 0xFFFF_FFFF
             if not crc:
-                raise RadioConfigurationError("v6 profile CRC is zero")
+                raise RadioConfigurationError("ordered scan profile CRC is zero")
             targets.append(dataclasses.replace(target, profile_image=image, profile_crc32=crc))
             words.append(saved)
-        radio.write_center_frequency_bufferless(setup.targets[-1].frequency_hz)
-        radio.write_center_frequency_bufferless(setup.targets[0].frequency_hz)
+        first_hz = setup.targets[0].frequency_hz
+        last_hz = setup.targets[-1].frequency_hz
+        # A single frequency or a repeated endpoint can leave the PLL clock
+        # cached at first_hz. An ordinary change exits Fast Lock before reload.
+        if last_hz == first_hz:
+            last_hz = first_hz + (1_000_000 if first_hz < 5_000_000_000 else -1_000_000)
+        radio.write_center_frequency_bufferless(last_hz)
+        radio.write_center_frequency_bufferless(first_hz)
         if radio.read_active_rx_fastlock_profile() is not None:
-            raise RadioConfigurationError("v6 preparation did not exit Fast Lock")
+            raise RadioConfigurationError("ordered scan preparation did not exit Fast Lock")
         for target in targets[:8]:
             saved = tuple(target.profile_image)
             radio.load_rx_fastlock_profile(target.profile, saved)
             if radio.save_rx_fastlock_profile(target.profile) != saved:
-                raise RadioConfigurationError("v6 initial slot reload changed")
+                raise RadioConfigurationError("ordered scan initial slot reload changed")
         prepared = dataclasses.replace(setup, targets=tuple(targets))
         prepared.pack()
         return AdaptiveScanRadioPreparation(
@@ -113,7 +121,7 @@ def prepare_position_scan_radio(
                 if buffers is not None:
                     radio.configure_kernel_buffers(buffers)
             except BaseException as cleanup:
-                failure.add_note(f"v6 preparation restoration failed: {cleanup!r}")
+                failure.add_note(f"ordered scan preparation restoration failed: {cleanup!r}")
         raise
     finally:
         radio.close()
@@ -159,14 +167,14 @@ class PositionRadioOwner:
                 )
             except BaseException as cleanup:
                 if failure is not None:
-                    failure.add_note(f"v6 restoration failed: {cleanup!r}")
+                    failure.add_note(f"ordered scan restoration failed: {cleanup!r}")
                 else:
                     failure = cleanup
             self._closed = True
             if failure is not None:
                 raise failure
         if self.restoration is None:
-            raise RuntimeError("v6 restoration has not completed")
+            raise RuntimeError("ordered scan restoration has not completed")
         return ContinuousRadioReceipt(self.preparation, self.session.terminal, self.restoration)
 
     @classmethod
@@ -178,11 +186,15 @@ class PositionRadioOwner:
         *,
         gain_db: float = 40.0,
         radio_factory: RadioFactory | None = None,
-        client_factory: Callable[[str], PositionClient] = PositionClient,
+        client_factory: Callable[[str], PositionClient] | None = None,
         before_start_hook: Callable[[AdaptiveScanRadioPreparation], None] | None = None,
         samples_per_block: int = 100_000,
     ) -> PositionRadioOwner:
         selected = require_physical_lan_uri(uri)
+        if client_factory is None:
+            client_factory = (
+                VariableScanClient if setup.protocol_version == VARIABLE_VERSION else PositionClient
+            )
         client = client_factory(selected.removeprefix("ip:"))
         client.capabilities()
         setup.validate()
@@ -201,7 +213,7 @@ class PositionRadioOwner:
             try:
                 restore_adaptive_scan_radio(preparation, radio_factory=radio_factory)
             except BaseException as cleanup:
-                failure.add_note(f"v6 START restoration failed: {cleanup!r}")
+                failure.add_note(f"ordered scan START restoration failed: {cleanup!r}")
             raise
         return cls(client, preparation, session, radio_factory=radio_factory)
 
@@ -213,5 +225,6 @@ class PositionRadioOwner:
                 self._request,
                 self.session.setup.session,
                 self.session.setup.generation,
+                protocol_version=self.session.setup.protocol_version,
             ),
         )
