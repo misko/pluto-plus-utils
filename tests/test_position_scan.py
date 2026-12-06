@@ -378,6 +378,93 @@ def test_single_if_releases_fastlock_and_prepares_only_the_active_slot():
     assert PositionSetup.unpack(preparation.setup.pack(), 7) == preparation.setup
 
 
+class RFPLLRadio(Radio):
+    """Model the Linux half-rate clock and full-Hz profile word decoder separately."""
+
+    def __init__(self):
+        super().__init__("ip:192.168.1.15", "serial")
+        self.calibrations = []
+
+    @staticmethod
+    def achieved(command):
+        reference, modulus = 80_000_000, 8_388_593
+        vco = command & ~1
+        divisor = 1
+        while vco <= 6_000_000_000:
+            vco *= 2
+            divisor *= 2
+        integer, remainder = divmod(vco, reference)
+        fraction = (remainder * modulus + reference // 2) // reference
+        return (reference * integer + reference * fraction // modulus) // divisor
+
+    def write_center_frequency_bufferless(self, command):
+        if (command & ~1) != self.cached_frequency:
+            self.frequency = self.achieved(command)
+            self.cached_frequency = self.frequency & ~1
+            self.active = None
+
+    def read_center_frequency(self):
+        return self.frequency & ~1
+
+    def store_rx_fastlock_profile(self, profile):
+        assert self.active is None
+        self.calibrations.append(self.frequency)
+        return super().store_rx_fastlock_profile(profile)
+
+
+def test_v7_half_rate_calibration_preserves_all_48_nominal_ifs():
+    nominal = FREQUENCIES + tuple(hz + 7_500_000 for hz in FREQUENCIES)
+    radio = RFPLLRadio()
+    assert [i for i, hz in enumerate(nominal) if abs(radio.achieved(hz) - hz) > 2] == [
+        32, 33, 41, 42, 47,
+    ]
+    preparation = prepare_position_scan_radio(
+        radio.identity.uri, "serial", setup(frequencies=nominal, version=7),
+        radio_factory=lambda *_: radio,
+    )
+    assert tuple(t.frequency_hz for t in preparation.setup.targets) == nominal
+    pairs = zip(radio.calibrations, nominal, strict=True)
+    assert all(abs(actual - hz) <= 2 for actual, hz in pairs)
+    assert radio.active is None
+
+
+@pytest.mark.parametrize("nominal", [
+    (3_100_000_023,),  # Upper even reads +3; lower neighbor satisfies the strict check.
+    (3_100_000_014,),  # Even command reads -4; upper neighbor satisfies it.
+    (3_100_000_013,),  # Even readback is -3 while the full-Hz profile is good at -2.
+    (70_000_000, 70_000_001, 6_000_000_000, 5_999_999_999, 70_000_000),
+    (1_234_567_891, 1_234_567_892, 1_234_567_891, 1_234_567_891),
+])
+def test_v7_half_rate_neighbors_repeated_endpoints_and_single_if_restore(nominal):
+    from pluto_plus.adaptive_scan_radio import restore_adaptive_scan_radio
+
+    radio = RFPLLRadio()
+    plan = setup(frequencies=nominal, version=7)
+    preparation = prepare_position_scan_radio(
+        radio.identity.uri, "serial", plan, radio_factory=lambda *_: radio
+    )
+    assert tuple(t.frequency_hz for t in preparation.setup.targets) == nominal
+    pairs = zip(radio.calibrations, nominal, strict=True)
+    assert all(abs(actual - hz) <= 2 for actual, hz in pairs)
+    assert len(radio.profiles) == len(nominal) and radio.active is None
+    restored = restore_adaptive_scan_radio(preparation, radio_factory=lambda *_: radio)
+    assert restored.fastlock_inactive and restored.observed == preparation.original
+
+
+def test_v7_immutable_tuning_miss_aborts_and_restores():
+    class StuckRadio(RFPLLRadio):
+        def read_center_frequency(self):
+            return super().read_center_frequency() + 50
+
+    radio = StuckRadio()
+    with pytest.raises(Exception, match="cannot meet profile tolerance"):
+        prepare_position_scan_radio(
+            radio.identity.uri, "serial", setup(frequencies=frequencies(1), version=7),
+            radio_factory=lambda *_: radio,
+        )
+    assert radio.restored and radio.closed and not radio.calibrations
+
+
 def test_variable_plan_negotiation_and_wire_rejections():
     plan = setup(frequencies=frequencies(48), version=7)
     caps = PositionCapabilities(protocol_version=7, maximum_targets=48)

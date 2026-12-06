@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from .adaptive_scan_client import AdaptiveScanVisit
 from .adaptive_scan_radio import (
     ADAPTIVE_SCAN_KERNEL_BUFFERS,
+    AdaptiveScanRadio,
     AdaptiveScanRadioPreparation,
     AdaptiveScanRadioRestoration,
     RadioFactory,
@@ -29,6 +30,36 @@ from .position_scan import (
     PositionStatus,
     VariableScanClient,
 )
+
+
+def _ordinary_v7_tune(radio: AdaptiveScanRadio, frequency_hz: int) -> int:
+    radio.write_center_frequency_bufferless(frequency_hz)
+    if radio.read_active_rx_fastlock_profile() is not None:
+        # clk_set_rate can skip a cached rate while the synthesizer is in Fast Lock.
+        step = 1_000_000 if frequency_hz < 5_000_000_000 else -1_000_000
+        radio.write_center_frequency_bufferless(frequency_hz + step)
+        radio.write_center_frequency_bufferless(frequency_hz)
+        if radio.read_active_rx_fastlock_profile() is not None:
+            raise RadioConfigurationError("ordered scan calibration did not exit Fast Lock")
+    return round(radio.read_center_frequency())
+
+
+def _calibrate_v7_lo(radio: AdaptiveScanRadio, nominal_hz: int) -> None:
+    # The 32-bit driver programs a half-rate clock. Odd inputs truncate to the
+    # lower even frequency; decoding the fractional-N profile rounds down again.
+    command_hz = nominal_hz + (nominal_hz & 1)
+    observed = _ordinary_v7_tune(radio, command_hz)
+    # Clock readback is the even floor of the full profile frequency. Move to
+    # the neighboring command if this observation proves a miss on either side.
+    if observed > nominal_hz + 2 and command_hz >= 70_000_002:
+        observed = _ordinary_v7_tune(radio, command_hz - 2)
+    elif observed < nominal_hz - 3 and command_hz <= 5_999_999_998:
+        observed = _ordinary_v7_tune(radio, command_hz + 2)
+    if not nominal_hz - 3 <= observed <= nominal_hz + 2:
+        raise RadioConfigurationError(
+            f"ordered scan LO cannot meet profile tolerance: requested={nominal_hz} "
+            f"clock_readback={observed}"
+        )
 
 
 def prepare_position_scan_radio(
@@ -70,11 +101,14 @@ def prepare_position_scan_radio(
         targets = []
         words = []
         for target in setup.targets:
-            radio.write_center_frequency_bufferless(target.frequency_hz)
-            # Clock-framework getters round differently from the profile
-            # decoder. The kernel separately enforces its tighter 2 Hz bound.
-            if abs(round(radio.read_center_frequency()) - target.frequency_hz) > 4:
-                raise RadioConfigurationError("ordered scan LO did not read back exactly")
+            if setup.protocol_version == VARIABLE_VERSION:
+                _calibrate_v7_lo(radio, target.frequency_hz)
+            else:
+                radio.write_center_frequency_bufferless(target.frequency_hz)
+                observed = round(radio.read_center_frequency())
+                # Preserve the v6 preparation tolerance. The kernel checks the full profile.
+                if abs(observed - target.frequency_hz) > 4:
+                    raise RadioConfigurationError("ordered scan LO did not read back exactly")
             saved = radio.store_rx_fastlock_profile(target.profile)
             if len(saved) != 16 or radio.save_rx_fastlock_profile(target.profile) != saved:
                 raise RadioConfigurationError("ordered scan profile save changed")
@@ -88,13 +122,14 @@ def prepare_position_scan_radio(
             targets.append(dataclasses.replace(target, profile_image=image, profile_crc32=crc))
             words.append(saved)
         first_hz = setup.targets[0].frequency_hz
-        last_hz = setup.targets[-1].frequency_hz
-        # A single frequency or a repeated endpoint can leave the PLL clock
-        # cached at first_hz. An ordinary change exits Fast Lock before reload.
-        if last_hz == first_hz:
-            last_hz = first_hz + (1_000_000 if first_hz < 5_000_000_000 else -1_000_000)
-        radio.write_center_frequency_bufferless(last_hz)
-        radio.write_center_frequency_bufferless(first_hz)
+        if setup.protocol_version == VARIABLE_VERSION:
+            _ordinary_v7_tune(radio, first_hz)
+        else:
+            last_hz = setup.targets[-1].frequency_hz
+            if last_hz == first_hz:
+                last_hz = first_hz + (1_000_000 if first_hz < 5_000_000_000 else -1_000_000)
+            radio.write_center_frequency_bufferless(last_hz)
+            radio.write_center_frequency_bufferless(first_hz)
         if radio.read_active_rx_fastlock_profile() is not None:
             raise RadioConfigurationError("ordered scan preparation did not exit Fast Lock")
         for target in targets[:8]:
