@@ -44,7 +44,34 @@ def build_continuous_setup(
     analog_bandwidth_hz: int | None = None,
     transition_budget_ms: int = 20,
 ) -> ContinuousSetup:
-    setup = ContinuousSetup(
+    setup = _continuous_setup(
+        session=session,
+        generation=generation,
+        seed=seed,
+        frequencies_hz=frequencies_hz,
+        analysis_digest=analysis_digest,
+        rx_mask=rx_mask,
+        source_rate_hz=source_rate_hz,
+        analog_bandwidth_hz=analog_bandwidth_hz,
+        transition_budget_ms=transition_budget_ms,
+    )
+    setup.validate()
+    return setup
+
+
+def _continuous_setup(
+    *,
+    session: int,
+    generation: int,
+    seed: int,
+    frequencies_hz: tuple[int, ...],
+    analysis_digest: bytes,
+    rx_mask: int = 3,
+    source_rate_hz: int = 2_500_000,
+    analog_bandwidth_hz: int | None = None,
+    transition_budget_ms: int = 20,
+) -> ContinuousSetup:
+    return ContinuousSetup(
         session=session,
         generation=generation,
         seed=seed,
@@ -70,8 +97,6 @@ def build_continuous_setup(
         ),
         rx_mask=rx_mask,
     )
-    setup.validate()
-    return setup
 
 
 def _fields(

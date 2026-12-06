@@ -50,3 +50,33 @@ or failed fixture cleanup exits with an error while preserving evidence. IQ
 gaps and partial/cancelled visits are retained with their original outcomes.
 Absolute sky frequency, relay voltage and spacecraft association require
 independent evidence; the fixed IF plan alone does not establish those facts.
+
+## Variable-length ordered raw-IQ scan (firmware v0.67)
+
+With a physical **2R2T** radio running the dual-RX scanner image, supply one
+`--if-hz` per tuner center in the requested order. The list may contain
+1–48 entries. The recorder negotiates protocol 7 before applying RF settings.
+Omitting the list selects the existing 24-target v6 station plan.
+
+```sh
+python -m pluto_plus.position_scan_record --uri ip:192.168.1.15 \
+  --serial 104000b29905000e17000800065934759d \
+  --if-hz 1081328125 --if-hz 1096328125 --if-hz 1111328125 \
+  --gain-db 40 --duration 5 --output ./three-ifs
+python -m pluto_plus.position_scan_verify ./three-ifs --minimum-sweeps 2
+```
+
+The sample rate is 10 MS/s and the analog bandwidth is 8 MHz. Each COMPLETE
+visit holds 200,000 complex samples on each of two receivers, or 1,600,000
+CI16 IQ bytes, after at least 20 ms of post-recall guard. The device drives
+the order and timing. At the wrap, the next target is the first IF on the
+list. Watch the verifier's measured revisit distribution for the actual period
+on a given plan.
+
+Read `plan.json` for the ordered IFs, `setup.bin` for the immutable profile
+images, `visits.bin` for the device receipts and IQ, and `iq-hashes.jsonl` for
+per-visit checksums and IQ payload offsets. The independent verifier checks
+the plan length, target, physical slot, replacement generation, measured IF,
+guard, counters, payload hashes, terminal accounting and restoration. Saved
+counter and tuning receipts establish the origin and integrity of the IQ.
+A known input tone provides an additional independent RF check.

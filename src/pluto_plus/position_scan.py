@@ -1,4 +1,4 @@
-"""Negotiated v6 24-target scan; v5 codecs and recordings remain unchanged."""
+"""Negotiated v6 position and v7 variable-length ordered scans."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import struct
 import zlib
 from collections.abc import Iterator
 from contextlib import suppress
+from typing import NamedTuple
 
 from . import adaptive_scan as wire
 from .adaptive_scan_client import (
@@ -22,7 +23,6 @@ from .adaptive_scan_client import (
 from .continuous_scan import (
     ContinuousControl,
     ContinuousControlError,
-    ContinuousSetup,
     ContinuousStatus,
     _fields,
 )
@@ -32,6 +32,22 @@ SETUP_BYTES = 1120
 VISIT_BYTES = 224
 TARGETS = 24
 SLOTS = 8
+VARIABLE_VERSION = 7
+
+
+class BankLayout(NamedTuple):
+    minimum: int
+    maximum: int
+    setup_bytes: int
+    visit_bytes: int
+
+
+def bank_layout(version: int) -> BankLayout:
+    if version == VERSION:
+        return BankLayout(TARGETS, TARGETS, SETUP_BYTES, VISIT_BYTES)
+    if version == VARIABLE_VERSION:
+        return BankLayout(1, 48, 2080, 232)
+    raise wire.AdaptiveScanProtocolError(f"unsupported banked scan version {version}")
 
 
 def _reheader(raw: bytes, version: int) -> bytes:
@@ -54,25 +70,30 @@ class PositionCapabilities(wire.ScanCapabilities):
     protocol_version: int = VERSION
 
     def validate(self) -> None:
-        if self != PositionCapabilities():
-            raise wire.AdaptiveScanProtocolError("unsupported v6 capabilities")
+        if self != PositionCapabilities(
+            maximum_targets=bank_layout(self.protocol_version).maximum,
+            protocol_version=self.protocol_version,
+        ):
+            raise wire.AdaptiveScanProtocolError("unsupported ordered scan capabilities")
 
     def pack(self) -> bytes:
         self.validate()
         from .continuous_scan import ContinuousCapabilities
 
         packet = bytearray(ContinuousCapabilities(rate_mask=1 | 0x10).pack())
-        struct.pack_into("<H", packet, 4, VERSION)
+        struct.pack_into("<H", packet, 4, self.protocol_version)
         struct.pack_into("<I", packet, 16, self.rate_mask)
         struct.pack_into("<I", packet, 28, self.maximum_targets)
         return wire._finish(packet)
 
     @classmethod
-    def unpack(cls, raw: bytes | bytearray | memoryview) -> PositionCapabilities:
-        packet = wire._check(raw, b"SPCP", wire.CAPS_BYTES, 0, versions=(VERSION,))
-        result = cls()
+    def unpack(
+        cls, raw: bytes | bytearray | memoryview, version: int = VERSION
+    ) -> PositionCapabilities:
+        packet = wire._check(raw, b"SPCP", wire.CAPS_BYTES, 0, versions=(version,))
+        result = cls(maximum_targets=bank_layout(version).maximum, protocol_version=version)
         if result.pack() != packet:
-            raise wire.AdaptiveScanProtocolError("v6 capabilities are not canonical")
+            raise wire.AdaptiveScanProtocolError("ordered scan capabilities are not canonical")
         return result
 
 
@@ -81,14 +102,19 @@ class PositionTarget(wire.ScanTarget):
     profile_image: bytes = b""
 
     def validate(self) -> None:
-        if not 0 <= self.channel < TARGETS or self.profile != self.channel % SLOTS:
-            raise wire.AdaptiveScanProtocolError("v6 logical target/physical slot changed")
+        if (
+            not 0 <= self.channel < bank_layout(VARIABLE_VERSION).maximum
+            or self.profile != self.channel % SLOTS
+        ):
+            raise wire.AdaptiveScanProtocolError(
+                "ordered scan logical target/physical slot changed"
+            )
         wire.ScanTarget.validate(dataclasses.replace(self, channel=self.channel % SLOTS))
         if self.profile_image and (
             len(self.profile_image) != 16
             or zlib.crc32(self.profile_image) & 0xFFFF_FFFF != self.profile_crc32
         ):
-            raise wire.AdaptiveScanProtocolError("v6 profile image CRC mismatch")
+            raise wire.AdaptiveScanProtocolError("ordered scan profile image CRC mismatch")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -96,36 +122,43 @@ class PositionSetup(wire.ScanSetup):
     targets: tuple[PositionTarget, ...]
     protocol_version: int = VERSION
 
+    def _first_slots(self) -> wire.ScanSetup:
+        # The common radio and bounded queue fields use the original setup codec.
+        fields = _fields(self)
+        fields.update(protocol_version=2, duration_ms=120, targets=self.targets[:SLOTS])
+        return wire.ScanSetup(**fields)
+
     def validate(self) -> None:
+        layout = bank_layout(self.protocol_version)
+        n = len(self.targets)
         if (
-            self.protocol_version != VERSION
-            or len(self.targets) != TARGETS
+            not layout.minimum <= n <= layout.maximum
             or self.source_rate_hz != 10_000_000
             or self.analog_bandwidth_hz != 8_000_000
             or self.rx_mask != 3
             or self.transition_budget_ms != 20
-            or tuple(t.channel for t in self.targets) != tuple(range(TARGETS))
+            or self.dwell_ms != 20
+            or self.duration_ms != 0
+            or self.maximum_boost != 1
+            or tuple(t.channel for t in self.targets) != tuple(range(n))
+            or any(t.baseline_weight != 1 for t in self.targets)
         ):
-            raise wire.AdaptiveScanProtocolError("v6 requires ordered 24-target dual RX 10 MS/s")
+            raise wire.AdaptiveScanProtocolError("invalid ordered scan count, geometry or targets")
         for target in self.targets:
             target.validate()
-        values = _fields(self)
-        values.update(protocol_version=5, targets=self.targets[:SLOTS])
-        ContinuousSetup(**values).validate()
-        if (self.dwell_ms + self.transition_budget_ms) * TARGETS > self.maximum_revisit_ms:
-            raise wire.AdaptiveScanProtocolError("v6 maximum revisit cannot cover plan")
+        self._first_slots().validate()
+        if (self.dwell_ms + self.transition_budget_ms) * n > self.maximum_revisit_ms:
+            raise wire.AdaptiveScanProtocolError("maximum revisit cannot cover plan")
 
     def pack(self) -> bytes:
         self.validate()
         if any(len(t.profile_image) != 16 or not t.profile_crc32 for t in self.targets):
-            raise wire.AdaptiveScanProtocolError("v6 needs all 24 prepared profile images")
-        values = _fields(self)
-        values.update(protocol_version=5, targets=self.targets[:SLOTS])
-        prefix = ContinuousSetup(**values).pack()[:144]
-        packet = bytearray(SETUP_BYTES)
-        packet[:144] = prefix
-        wire._header(packet, b"SPSQ", 1, VERSION)
-        struct.pack_into("<I", packet, 96, TARGETS)
+            raise wire.AdaptiveScanProtocolError("scan needs all prepared profile images")
+        packet = bytearray(bank_layout(self.protocol_version).setup_bytes)
+        packet[:144] = self._first_slots().pack()[:144]
+        wire._header(packet, b"SPSQ", 1, self.protocol_version)
+        struct.pack_into("<I", packet, 48, 0)
+        struct.pack_into("<I", packet, 96, len(self.targets))
         for index, target in enumerate(self.targets):
             struct.pack_into(
                 "<IIQII16s",
@@ -141,19 +174,21 @@ class PositionSetup(wire.ScanSetup):
         return wire._finish(packet)
 
     @classmethod
-    def unpack(cls, raw: bytes | bytearray | memoryview) -> PositionSetup:
-        packet = wire._check(raw, b"SPSQ", SETUP_BYTES, 1, versions=(VERSION,))
-        wire._require_zero(packet, 1104, 1116)
-        if struct.unpack_from("<I", packet, 96)[0] != TARGETS:
-            raise wire.AdaptiveScanProtocolError("v6 target count changed")
+    def unpack(cls, raw: bytes | bytearray | memoryview, version: int = VERSION) -> PositionSetup:
+        layout = bank_layout(version)
+        packet = wire._check(raw, b"SPSQ", layout.setup_bytes, 1, versions=(version,))
+        n = struct.unpack_from("<I", packet, 96)[0]
+        if not layout.minimum <= n <= layout.maximum:
+            raise wire.AdaptiveScanProtocolError("setup target count outside capacity")
+        wire._require_zero(packet, 144 + n * 40, len(packet) - 4)
         targets = tuple(
-            PositionTarget(*struct.unpack_from("<IIQII16s", packet, 144 + i * 40))
-            for i in range(TARGETS)
+            PositionTarget(*struct.unpack_from("<IIQII16s", packet, 144 + i * 40)) for i in range(n)
         )
         legacy = bytearray(wire.SETUP_BYTES)
         legacy[:144] = packet[:144]
-        wire._header(legacy, b"SPSQ", 1, 5)
-        struct.pack_into("<I", legacy, 96, SLOTS)
+        wire._header(legacy, b"SPSQ", 1, 2)
+        struct.pack_into("<I", legacy, 48, 120)
+        struct.pack_into("<I", legacy, 96, min(n, SLOTS))
         for index, target in enumerate(targets[:SLOTS]):
             struct.pack_into(
                 "<IIQII",
@@ -165,10 +200,12 @@ class PositionSetup(wire.ScanSetup):
                 target.baseline_weight,
                 target.profile_crc32,
             )
-        base = ContinuousSetup.unpack(wire._finish(legacy))
-        result = cls(**(_fields(base) | {"targets": targets, "protocol_version": VERSION}))
+        base = wire.ScanSetup.unpack(wire._finish(legacy))
+        result = cls(
+            **(_fields(base) | {"targets": targets, "protocol_version": version, "duration_ms": 0})
+        )
         if result.pack() != packet:
-            raise wire.AdaptiveScanProtocolError("v6 setup is not canonical")
+            raise wire.AdaptiveScanProtocolError("ordered scan setup is not canonical")
         return result
 
 
@@ -179,12 +216,15 @@ def build_position_setup(
     seed: int,
     frequencies_hz: tuple[int, ...],
     analysis_digest: bytes,
+    protocol_version: int = VERSION,
 ) -> PositionSetup:
-    from .continuous_scan import build_continuous_setup
+    from .continuous_scan import _continuous_setup
 
-    if len(frequencies_hz) != TARGETS:
-        raise ValueError("24 IFs required")
-    base = build_continuous_setup(
+    count = len(frequencies_hz)
+    layout = bank_layout(protocol_version)
+    if not layout.minimum <= count <= layout.maximum:
+        raise ValueError(f"expected {layout.minimum}..{layout.maximum} IFs")
+    base = _continuous_setup(
         session=session,
         generation=generation,
         seed=seed,
@@ -197,7 +237,7 @@ def build_position_setup(
         **(
             _fields(base)
             | {
-                "protocol_version": VERSION,
+                "protocol_version": protocol_version,
                 "targets": tuple(
                     PositionTarget(i, i % SLOTS, hz, 1, 0) for i, hz in enumerate(frequencies_hz)
                 ),
@@ -219,16 +259,21 @@ class PositionVisit(wire.ScanVisit):
     original_profile_crc32: int = 0
     rx_mask: int = 3
     plan_digest: bytes = bytes(32)
+    target_count: int = TARGETS
 
     def pack(self) -> bytes:
         from .continuous_scan import ContinuousVisit
 
+        layout = bank_layout(self.protocol_version)
         if (
-            self.protocol_version != VERSION
-            or not 0 <= self.target < TARGETS
-            or self.target != self.visit % TARGETS
+            not layout.minimum <= self.target_count <= layout.maximum
+            or not 0 <= self.target < self.target_count
+            or self.target != self.visit % self.target_count
             or self.profile != self.target % SLOTS
-            or self.sweep != self.visit // TARGETS
+            or self.sweep != self.visit // self.target_count
+            or (
+                self.protocol_version == VARIABLE_VERSION and self.eligible_mask != 1 << self.target
+            )
             or not self.transition_before
             <= self.load_after
             <= self.recall_before
@@ -240,23 +285,27 @@ class PositionVisit(wire.ScanVisit):
             or len(self.plan_digest) != 32
             or not any(self.plan_digest)
         ):
-            raise wire.AdaptiveScanProtocolError("v6 visit identity or timing changed")
+            raise wire.AdaptiveScanProtocolError("ordered scan visit identity or timing changed")
         if self.result is wire.VisitResult.COMPLETE and (
             not self.slot_generation
             or not self.original_profile_crc32
             or not self.profile_crc32
             or abs(self.verified_frequency_hz - self.frequency_hz) > 2
         ):
-            raise wire.AdaptiveScanProtocolError("v6 complete visit lacks verified tuning")
+            raise wire.AdaptiveScanProtocolError(
+                "ordered scan complete visit lacks verified tuning"
+            )
         names = {field.name for field in dataclasses.fields(wire.ScanVisit)}
         values = {key: value for key, value in _fields(self).items() if key in names}
         values.update(protocol_version=5, target=self.target % SLOTS, eligible_mask=255)
         legacy = ContinuousVisit(**values).pack()
-        packet = bytearray(VISIT_BYTES)
+        packet = bytearray(layout.visit_bytes)
         packet[:140] = legacy[:140]
-        wire._header(packet, b"SPVR", self.flags, VERSION)
+        wire._header(packet, b"SPVR", self.flags, self.protocol_version)
         struct.pack_into("<I", packet, 112, self.target)
-        struct.pack_into("<I", packet, 124, self.eligible_mask)
+        struct.pack_into("<I", packet, 124, self.eligible_mask & 0xFFFF_FFFF)
+        if self.protocol_version == VARIABLE_VERSION:
+            struct.pack_into("<II", packet, 220, self.eligible_mask >> 32, self.target_count)
         struct.pack_into(
             "<QQQQQII32s",
             packet,
@@ -273,15 +322,20 @@ class PositionVisit(wire.ScanVisit):
         return wire._finish(packet)
 
     @classmethod
-    def unpack(cls, raw: bytes | bytearray | memoryview) -> PositionVisit:
-        if len(raw) != VISIT_BYTES:
-            raise wire.AdaptiveScanProtocolError("v6 visit size changed")
+    def unpack(cls, raw: bytes | bytearray | memoryview, version: int = VERSION) -> PositionVisit:
+        layout = bank_layout(version)
+        if len(raw) != layout.visit_bytes:
+            raise wire.AdaptiveScanProtocolError("ordered scan visit size changed")
         flags = struct.unpack_from("<I", raw, 12)[0]
-        packet = wire._check(raw, b"SPVR", VISIT_BYTES, flags, versions=(VERSION,))
+        packet = wire._check(raw, b"SPVR", layout.visit_bytes, flags, versions=(version,))
         target = struct.unpack_from("<I", packet, 112)[0]
         eligible = struct.unpack_from("<I", packet, 124)[0]
-        if eligible & ~0xFF_FFFF:
-            raise wire.AdaptiveScanProtocolError("v6 eligibility outside plan")
+        n = TARGETS
+        if version == VARIABLE_VERSION:
+            upper, n = struct.unpack_from("<II", packet, 220)
+            eligible |= upper << 32
+        if not layout.minimum <= n <= layout.maximum or eligible >> n:
+            raise wire.AdaptiveScanProtocolError("ordered scan eligibility outside plan")
         legacy = bytearray(wire.VISIT_BYTES)
         legacy[:140] = packet[:140]
         wire._header(legacy, b"SPVR", flags, 5)
@@ -295,7 +349,8 @@ class PositionVisit(wire.ScanVisit):
             **(
                 _fields(base)
                 | {
-                    "protocol_version": VERSION,
+                    "protocol_version": version,
+                    "target_count": n,
                     "target": target,
                     "eligible_mask": eligible,
                     **dict(
@@ -318,37 +373,42 @@ class PositionVisit(wire.ScanVisit):
             )
         )
         if result.pack() != packet:
-            raise wire.AdaptiveScanProtocolError("v6 visit is not canonical")
+            raise wire.AdaptiveScanProtocolError("ordered scan visit is not canonical")
         return result
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class PositionControl(ContinuousControl):
+    protocol_version: int = VERSION
+
     def pack(self) -> bytes:
-        return _reheader(ContinuousControl.pack(self), VERSION)
+        bank_layout(self.protocol_version)
+        return _reheader(ContinuousControl.pack(self), self.protocol_version)
 
     @classmethod
-    def unpack(cls, raw: bytes) -> PositionControl:
+    def unpack(cls, raw: bytes, version: int = VERSION) -> PositionControl:
         flags = struct.unpack_from("<I", raw, 12)[0] if len(raw) == 48 else 0
-        wire._check(raw, b"SPCQ", 48, flags, versions=(VERSION,))
+        wire._check(raw, b"SPCQ", 48, flags, versions=(version,))
         base = ContinuousControl.unpack(_reheader(raw, 5))
-        return cls(base.request, base.session, base.generation, base.forced)
+        return cls(base.request, base.session, base.generation, base.forced, version)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class PositionStatus(ContinuousStatus):
+    protocol_version: int = VERSION
+
     def pack(self) -> bytes:
-        if self.target not in (*range(TARGETS), 0xFFFF_FFFF):
-            raise wire.AdaptiveScanProtocolError("v6 status target outside plan")
+        if self.target not in (*range(bank_layout(self.protocol_version).maximum), 0xFFFF_FFFF):
+            raise wire.AdaptiveScanProtocolError("ordered scan status target outside plan")
         legacy = dataclasses.replace(self, target=self.target % SLOTS)
         raw = bytearray(ContinuousStatus.pack(legacy))
-        struct.pack_into("<H", raw, 4, VERSION)
+        struct.pack_into("<H", raw, 4, self.protocol_version)
         struct.pack_into("<I", raw, 92, self.target)
         return wire._finish(raw)
 
     @classmethod
-    def unpack(cls, raw: bytes) -> PositionStatus:
-        wire._check(raw, b"SPCS", 128, 1, versions=(VERSION,))
+    def unpack(cls, raw: bytes, version: int = VERSION) -> PositionStatus:
+        wire._check(raw, b"SPCS", 128, 1, versions=(version,))
         target = struct.unpack_from("<I", raw, 92)[0]
         legacy = bytearray(raw)
         struct.pack_into("<H", legacy, 4, 5)
@@ -357,39 +417,47 @@ class PositionStatus(ContinuousStatus):
         result = cls(
             **(
                 {field.name: getattr(base, field.name) for field in dataclasses.fields(base)}
-                | {"target": target}
+                | {"target": target, "protocol_version": version}
             )
         )
         if result.pack() != raw:
-            raise wire.AdaptiveScanProtocolError("v6 status is not canonical")
+            raise wire.AdaptiveScanProtocolError("ordered scan status is not canonical")
         return result
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class PositionTerminal(wire.ScanTerminal):
+    protocol_version: int = VERSION
+
     def pack(self) -> bytes:
-        return _reheader(wire.ScanTerminal.pack(self), VERSION)
+        bank_layout(self.protocol_version)
+        return _reheader(wire.ScanTerminal.pack(self), self.protocol_version)
 
     @classmethod
-    def unpack(cls, raw: bytes | bytearray | memoryview) -> PositionTerminal:
+    def unpack(
+        cls, raw: bytes | bytearray | memoryview, version: int = VERSION
+    ) -> PositionTerminal:
         raw = bytes(raw)
-        wire._check(raw, b"SPFT", wire.TERMINAL_BYTES, wire.TERMINAL_FLAGS, versions=(VERSION,))
+        wire._check(raw, b"SPFT", wire.TERMINAL_BYTES, wire.TERMINAL_FLAGS, versions=(version,))
         base = wire.ScanTerminal.unpack(_reheader(raw, 1))
-        result = cls(**_fields(base))
+        result = cls(**(_fields(base) | {"protocol_version": version}))
         if result.pack() != raw:
-            raise wire.AdaptiveScanProtocolError("v6 terminal is not canonical")
+            raise wire.AdaptiveScanProtocolError("ordered scan terminal is not canonical")
         return result
 
 
 class PositionClient(AdaptiveScanClient):
+    protocol_version = VERSION
+
     def capabilities(self) -> PositionCapabilities:
         connection = self._connection()
         try:
-            connection.sendall(b"SCANCAPS6 96\n")
-            size = _require_success(_integer(connection), "SCANCAPS6")
+            command = f"SCANCAPS{self.protocol_version}"
+            connection.sendall(f"{command} 96\n".encode())
+            size = _require_success(_integer(connection), command)
             if size != wire.CAPS_BYTES:
-                raise AdaptiveScanTransportError("v6 capability size changed")
-            return PositionCapabilities.unpack(_exact(connection, size))
+                raise AdaptiveScanTransportError("ordered scan capability size changed")
+            return PositionCapabilities.unpack(_exact(connection, size), self.protocol_version)
         finally:
             connection.close()
 
@@ -401,8 +469,8 @@ class PositionClient(AdaptiveScanClient):
         samples_per_block: int = 100_000,
         scan_mask: str | None = None,
     ) -> PositionSession:
-        if not isinstance(setup, PositionSetup):
-            raise ValueError("v6 client requires separate position setup")
+        if not isinstance(setup, PositionSetup) or setup.protocol_version != self.protocol_version:
+            raise ValueError("ordered scan client requires separate position setup")
         session = AdaptiveScanClient.start(
             self, setup, device=device, samples_per_block=samples_per_block, scan_mask=scan_mask
         )
@@ -411,25 +479,31 @@ class PositionClient(AdaptiveScanClient):
     def control(
         self, device: str, request: PositionControl, *, stop: bool = False
     ) -> PositionStatus:
+        command = ("SCANSTOP" if stop else "SCANSTATUS") + str(self.protocol_version)
+        if request.protocol_version != self.protocol_version:
+            raise ValueError("scan control version differs from negotiated protocol")
         connection = self._connection()
-        command = "SCANSTOP6" if stop else "SCANSTATUS6"
         try:
             connection.sendall(f"{command} {device} 48\n".encode() + request.pack())
             size = _integer(connection)
             if size < 0:
                 raise ContinuousControlError(command, -size)
             if size != 128:
-                raise AdaptiveScanTransportError("v6 status size changed")
-            result = PositionStatus.unpack(_exact(connection, size))
+                raise AdaptiveScanTransportError("ordered scan status size changed")
+            result = PositionStatus.unpack(_exact(connection, size), self.protocol_version)
             if (result.request, result.session, result.generation) != (
                 request.request,
                 request.session,
                 request.generation,
             ):
-                raise AdaptiveScanTransportError("stale v6 status identity")
+                raise AdaptiveScanTransportError("stale ordered scan status identity")
             return result
         finally:
             connection.close()
+
+
+class VariableScanClient(PositionClient):
+    protocol_version = VARIABLE_VERSION
 
 
 class PositionSession(AdaptiveScanSession):
@@ -441,31 +515,40 @@ class PositionSession(AdaptiveScanSession):
     ) -> None:
         super().__init__(owner, connection, device, setup)
         self._slot_generations = [1] * SLOTS
+        self._slot_targets = list(range(SLOTS))
 
     def _validate_visit(self, record: wire.ScanVisit) -> None:
         if not isinstance(record, PositionVisit):
-            raise AdaptiveScanTransportError("v6 visit type changed")
+            raise AdaptiveScanTransportError("ordered scan visit type changed")
         record.pack()
-        if record.target != record.visit % TARGETS or record.sweep != record.visit // TARGETS:
-            raise AdaptiveScanTransportError("v6 target order changed")
+        n = len(self.setup.targets)
+        if (
+            record.target_count != n
+            or record.target != record.visit % n
+            or record.sweep != record.visit // n
+        ):
+            raise AdaptiveScanTransportError("ordered scan target order changed")
         target = self.setup.targets[record.target]
         if record.plan_digest != self.setup.analysis_digest:
-            raise AdaptiveScanTransportError("v6 visit plan digest changed")
+            raise AdaptiveScanTransportError("ordered scan visit plan digest changed")
         if record.result is wire.VisitResult.COMPLETE:
             if record.original_profile_crc32 != target.profile_crc32:
-                raise AdaptiveScanTransportError("v6 immutable profile CRC changed")
+                raise AdaptiveScanTransportError("ordered scan immutable profile CRC changed")
             if abs(record.verified_frequency_hz - target.frequency_hz) > 2:
-                raise AdaptiveScanTransportError("v6 verified IF changed")
+                raise AdaptiveScanTransportError("ordered scan verified IF changed")
             previous = self._slot_generations[record.profile]
-            if record.slot_generation != previous + int(record.visit >= SLOTS):
-                raise AdaptiveScanTransportError("v6 slot generation regressed")
+            if record.slot_generation != previous + int(
+                self._slot_targets[record.profile] != record.target
+            ):
+                raise AdaptiveScanTransportError("ordered scan slot generation regressed")
             if (
                 record.valid_start
                 < max(record.selection_counter, record.transition_after) + 200_000
             ):
-                raise AdaptiveScanTransportError("v6 post-recall guard too short")
+                raise AdaptiveScanTransportError("ordered scan post-recall guard too short")
         if record.slot_generation:
             self._slot_generations[record.profile] = record.slot_generation
+            self._slot_targets[record.profile] = record.target
         AdaptiveScanSession._validate_visit(self, record)
         # An empty cancelled guard keeps its planned future valid interval in
         # the immutable receipt. Only acquired IQ and observed transition
@@ -478,32 +561,33 @@ class PositionSession(AdaptiveScanSession):
 
     def visits(self) -> Iterator[AdaptiveScanVisit]:
         if self._iterated or self._closed:
-            raise AdaptiveScanTransportError("v6 stream is single-use")
+            raise AdaptiveScanTransportError("ordered scan stream is single-use")
         self._iterated = True
         try:
             while True:
                 size = _require_success(_integer(self._connection), "READSCAN")
-                if size == VISIT_BYTES:
-                    record = PositionVisit.unpack(_exact(self._connection, size))
+                version = self.setup.protocol_version
+                if size == bank_layout(version).visit_bytes:
+                    record = PositionVisit.unpack(_exact(self._connection, size), version)
                     self._validate_visit(record)
                     count = _require_success(_integer(self._connection), "READSCAN IQ")
                     if count != record.iq_bytes:
-                        raise AdaptiveScanTransportError("v6 IQ length changed")
+                        raise AdaptiveScanTransportError("ordered scan IQ length changed")
                     yield AdaptiveScanVisit(record, _exact(self._connection, count))
                 elif size == wire.TERMINAL_BYTES:
-                    terminal = PositionTerminal.unpack(_exact(self._connection, size))
+                    terminal = PositionTerminal.unpack(_exact(self._connection, size), version)
                     if _require_success(_integer(self._connection), "terminal IQ"):
-                        raise AdaptiveScanTransportError("v6 terminal has IQ")
+                        raise AdaptiveScanTransportError("ordered scan terminal has IQ")
                     if (terminal.session, terminal.generation) != (
                         self.setup.session,
                         self.setup.generation,
                     ):
-                        raise AdaptiveScanTransportError("v6 terminal identity changed")
+                        raise AdaptiveScanTransportError("ordered scan terminal identity changed")
                     self._validate_terminal(terminal)
                     self.terminal = terminal
                     return
                 else:
-                    raise AdaptiveScanTransportError("v6 READSCAN size changed")
+                    raise AdaptiveScanTransportError("ordered scan READSCAN size changed")
         finally:
             if self.terminal is None:
                 self._connection.close()
@@ -512,7 +596,13 @@ class PositionSession(AdaptiveScanSession):
     def request_stop(self, request: int, *, forced: bool = False) -> PositionStatus:
         return self._owner.control(
             self.device,
-            PositionControl(request, self.setup.session, self.setup.generation, forced),
+            PositionControl(
+                request,
+                self.setup.session,
+                self.setup.generation,
+                forced,
+                self.setup.protocol_version,
+            ),
             stop=True,
         )
 

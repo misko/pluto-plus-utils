@@ -1,4 +1,4 @@
-"""Bounded v6 recorder. Keep native wire receipts alongside unmodified CI16 IQ."""
+"""Bounded ordered raw-IQ recorder. Keep native wire receipts alongside unmodified CI16 IQ."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 from threading import Timer
 from typing import Any
 
-from .position_scan import build_position_setup
+from .position_scan import VARIABLE_VERSION, VERSION, build_position_setup
 from .position_scan_radio import PositionRadioOwner
 from .radio_lock import acquire_radio_lock
 
@@ -55,6 +55,7 @@ def _record_position_scan(
     serial: str,
     output: Path,
     *,
+    frequencies_hz: tuple[int, ...] | None = None,
     duration: float = 60,
     gain_db: float = 40,
     before_start_hook: Callable[[Any], None] | None = None,
@@ -66,10 +67,11 @@ def _record_position_scan(
         raise ValueError("capture must be bounded to at most 30 minutes")
     if output.resolve() == Path("/mnt/qnap01") or Path("/mnt/qnap01") in output.resolve().parents:
         raise ValueError("recording cannot write beneath QNAP")
-    output.mkdir(parents=True, exist_ok=False)
+    version = VERSION if frequencies_hz is None else VARIABLE_VERSION
+    frequencies = FREQUENCIES if frequencies_hz is None else frequencies_hz
     plan = {
         "schema": "spf.position-plan/v1",
-        "frequencies_hz": FREQUENCIES,
+        "frequencies_hz": frequencies,
         "target_labels": [f"ch{channel}-{axis}" for channel in range(1, 9) for axis in "XYZ"],
         "source_rate_hz": 10_000_000,
         "bandwidth_hz": 8_000_000,
@@ -79,17 +81,28 @@ def _record_position_scan(
         "rf_mapping_authority": "hypothesis",
         "analysis_path": "interior-position",
     }
+    if version == VARIABLE_VERSION:
+        plan.update(
+            schema="spf.variable-scan-plan/v1",
+            analysis_path="raw-iq",
+            rf_mapping_authority="user-if",
+            target_labels=[f"if-{i}" for i in range(len(frequencies))],
+        )
     plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
-    (output / "plan.json").write_bytes(plan_bytes)
     setup = build_position_setup(
         session=secrets.randbits(63) or 1,
         generation=secrets.randbits(63) or 1,
         seed=secrets.randbits(32) or 1,
-        frequencies_hz=FREQUENCIES,
+        frequencies_hz=frequencies,
+        protocol_version=version,
         analysis_digest=hashlib.sha256(plan_bytes).digest(),
     )
+    output.mkdir(parents=True, exist_ok=False)
+    (output / "plan.json").write_bytes(plan_bytes)
     report: dict[str, Any] = {
-        "schema": "spf.position-capture/v1",
+        "schema": "spf.position-capture/v1"
+        if version == VERSION
+        else "spf.variable-scan-capture/v1",
         "uri": uri,
         "serial": serial,
         "duration_requested_s": duration,
@@ -110,7 +123,11 @@ def _record_position_scan(
             before_start_hook(preparation)
 
     try:
-        owner = owner_factory(uri, serial, setup, gain_db=gain_db, before_start_hook=prepared)
+        # At 10 MS/s a single full 20 ms dual-RX visit fits a 200k-sample DMA block.
+        options = {"samples_per_block": 200_000} if version == VARIABLE_VERSION else {}
+        owner = owner_factory(
+            uri, serial, setup, gain_db=gain_db, before_start_hook=prepared, **options
+        )
         # A fixture owner may invoke neither preparation hook nor a hardware context.
         if not (output / "setup.bin").exists():
             prepared(owner.preparation)
@@ -152,7 +169,7 @@ def _record_position_scan(
                     on_visit(item, plan)
             terminal = owner.session.terminal
             if terminal is None:
-                raise RuntimeError("v6 recorder did not obtain a terminal")
+                raise RuntimeError("ordered scan recorder did not obtain a terminal")
             raw = terminal.pack()
             stream.write(struct.pack("<I", len(raw)) + raw + struct.pack("<Q", 0))
             stream.flush()
@@ -218,9 +235,20 @@ def main() -> None:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--duration", type=float, default=60)
     parser.add_argument("--gain-db", type=float, default=40)
+    parser.add_argument(
+        "--if-hz",
+        action="append",
+        type=int,
+        help="Ordered IF in Hz. Repeat 1–48 times for v7. Omit for the v6 station plan.",
+    )
     args = parser.parse_args()
     report = record_position_scan(
-        args.uri, args.serial, args.output, duration=args.duration, gain_db=args.gain_db
+        args.uri,
+        args.serial,
+        args.output,
+        duration=args.duration,
+        gain_db=args.gain_db,
+        frequencies_hz=tuple(args.if_hz) if args.if_hz is not None else None,
     )
     print(json.dumps(report, indent=2))
 
