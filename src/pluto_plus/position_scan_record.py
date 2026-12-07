@@ -272,7 +272,7 @@ def main() -> None:
         "--if-hz",
         action="append",
         type=int,
-        help="Ordered IF in Hz. Repeat 1–48 times for v7. Omit for the v6 station plan.",
+        help="Ordered IF in Hz. Supply 1–48 entries or omit to use the 24 station IFs.",
     )
     parser.add_argument(
         "--dwell-ms",
