@@ -34,6 +34,14 @@ class AdaptiveScanTransportError(RuntimeError):
     """The scan server violated the negotiated stream or rejected a command."""
 
 
+class AdaptiveScanCommandError(AdaptiveScanTransportError):
+    """An iiOD command returned a negative errno on a complete response line."""
+
+    def __init__(self, command: str, error_number: int) -> None:
+        self.errno = error_number
+        super().__init__(f"{command} failed with errno {error_number}")
+
+
 class SocketLike(Protocol):
     def sendall(self, data: bytes) -> None: ...
 
@@ -81,7 +89,7 @@ def _exact(connection: SocketLike, size: int) -> bytes:
 
 def _require_success(value: int, command: str) -> int:
     if value < 0:
-        raise AdaptiveScanTransportError(f"{command} failed with errno {-value}")
+        raise AdaptiveScanCommandError(command, -value)
     return value
 
 

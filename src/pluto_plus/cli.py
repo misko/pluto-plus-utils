@@ -16,7 +16,7 @@ from enum import Enum
 from importlib import import_module
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Annotated, Any, NoReturn, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -4238,6 +4238,86 @@ def job_list(ctx: typer.Context, radio_id: str | None = typer.Option(None, "--ra
 def artifact_list(ctx: typer.Context) -> None:
     """List immutable capture artifacts."""
     _emit(_api(ctx).request("GET", "artifacts"))
+
+
+@scan_app.command("capabilities")
+def scan_capabilities_command(
+    uri: Annotated[str, typer.Option("--uri", help="Exact physical LAN libiio URI.")],
+    serial: Annotated[str, typer.Option("--serial", help="Expected radio serial.")],
+) -> None:
+    """Report the running topology, sample clocks, v8 raw scan and autonomous FPGA readers."""
+    from .scan_capabilities import scan_capabilities
+
+    try:
+        result = scan_capabilities(uri, serial)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _fail("scan_capabilities_failed", str(exc), 5)
+    _emit(result)
+
+
+@scan_app.command("processed")
+def scan_processed(
+    uri: Annotated[str, typer.Option("--uri", help="Exact physical LAN libiio URI.")],
+    serial: Annotated[str, typer.Option("--serial")],
+    output: Annotated[Path, typer.Option("--output", help="Create this new archive directory.")],
+    targets: Annotated[list[str], typer.Option("--target", help="Ordered CHANNEL:READER:DWELL_MS")],
+    sweeps: int = typer.Option(1, "--sweeps", min=1),
+    queue_bytes: int = typer.Option(4194304, "--queue-bytes"),
+    gain_mode: str = typer.Option("manual", "--gain-mode"),
+    gain_db: float = typer.Option(40.0, "--gain-db"),
+) -> None:
+    """Record a bounded, autonomous 60 MS/s processed-result scan in physical 1R1T."""
+    from .processed_scan import ProcessedPlan, ProcessedTarget
+    from .processed_scan_record import record_processed_scan
+
+    try:
+        slots = []
+        for entry in targets:
+            parts = entry.split(":")
+            if len(parts) != 3:
+                raise ValueError("each target must have the form CHANNEL:READER:DWELL_MS")
+            slots.append(ProcessedTarget.for_channel(int(parts[0]), parts[1], int(parts[2])))
+        plan = ProcessedPlan(tuple(slots), sweeps=sweeps, queue_bytes=queue_bytes)
+        report = record_processed_scan(
+            uri, serial, output, plan, gain_db=gain_db, gain_mode=gain_mode
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        _fail("processed_scan_failed", str(exc), 5)
+    _emit({"archive": str(output), "passed": report["passed"], "terminal": report["terminal"]})
+    if not report["passed"]:
+        raise typer.Exit(5)
+
+
+@scan_app.command("processed-recover")
+def scan_processed_recover(output: Annotated[Path, typer.Argument()]) -> None:
+    """Fence a live interrupted session and restore its saved radio settings."""
+    from .processed_scan_record import recover_processed_scan
+
+    try:
+        report = recover_processed_scan(output)
+    except (KeyError, OSError, RuntimeError, ValueError) as exc:
+        _fail("processed_recovery_failed", str(exc), 5)
+    _emit(
+        {
+            "archive": str(output),
+            "host_restored": report["host_restored"],
+            "released": report["released"],
+        }
+    )
+
+
+@scan_app.command("processed-verify")
+def scan_processed_verify(output: Annotated[Path, typer.Argument()]) -> None:
+    """Revalidate an archived native spool, its calibration and restoration receipts."""
+    from .processed_scan_record import verify_processed_scan
+
+    try:
+        result = verify_processed_scan(output)
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        _fail("invalid_processed_archive", str(exc), 5)
+    _emit(result)
+    if not result["passed"]:
+        raise typer.Exit(5)
 
 
 @scan_app.command("start")

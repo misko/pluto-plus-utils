@@ -1,5 +1,7 @@
 # Pluto+ Utils
 
+The 60 MS/s FPGA scanner returns compact per-visit measurements for supported reader and channel combinations. [Processed scan CLI and Python API](docs/processed-scan-60m.md)
+
 The additive [continuous ordered scan v5 host companion](docs/continuous-ordered-scan-v5.md)
 provides eight-target 20 ms IQ sessions, independent status/stop controls and
 separate device/host restoration receipts. It uses the matched continuous
