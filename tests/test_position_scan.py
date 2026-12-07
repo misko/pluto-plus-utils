@@ -53,7 +53,7 @@ def test_recorder_holds_station_lock_and_cleanup_runs_on_start_failure(tmp_path)
     assert json.loads((output / "capture.json").read_text())["error"]
 
 
-def setup(digest=b"a" * 32, *, frequencies=FREQUENCIES, version=6, dwells=None):
+def setup(digest=b"a" * 32, *, frequencies=FREQUENCIES, version=6, dwells=None, rx_mask=3):
     value = build_position_setup(
         session=1,
         generation=2,
@@ -62,6 +62,7 @@ def setup(digest=b"a" * 32, *, frequencies=FREQUENCIES, version=6, dwells=None):
         analysis_digest=digest,
         protocol_version=version,
         dwell_ms=dwells,
+        rx_mask=rx_mask,
     )
     return dataclasses.replace(
         value,
@@ -145,7 +146,8 @@ def visit(sequence=0, plan=None, slot_generation=None):
         valid_end=start + target.dwell_ms * 10_000,
         frequency_hz=target.frequency_hz,
         verified_frequency_hz=target.frequency_hz - 2,
-        iq_bytes=target.dwell_ms * 80_000,
+        iq_bytes=target.dwell_ms * 40_000 * plan.rx_mask.bit_count(),
+        rx_mask=plan.rx_mask,
         requested_dwell_ms=target.dwell_ms,
         missing_samples_before=0,
         analog_bandwidth_hz=8_000_000,
@@ -735,7 +737,8 @@ def test_v8_invalid_dwell_fails_before_acquisition(tmp_path, bad):
     assert not path.exists()
 
 
-def test_v8_archive_verifies_each_dwell_and_rejects_rehashed_wrong_receipt(tmp_path):
+@pytest.mark.parametrize("rx_mask", [1, 3])
+def test_v8_archive_verifies_each_dwell_and_rejects_rehashed_wrong_receipt(tmp_path, rx_mask):
     from pluto_plus.position_scan import DwellScanClient
 
     @dataclasses.dataclass
@@ -746,7 +749,11 @@ def test_v8_archive_verifies_each_dwell_and_rejects_rehashed_wrong_receipt(tmp_p
         def __init__(self, uri, serial, plan, **kwargs):
             assert kwargs["samples_per_block"] == 200_000
             self.plan = setup(
-                plan.analysis_digest, frequencies=frequencies(2), version=8, dwells=(20, 100)
+                plan.analysis_digest,
+                frequencies=frequencies(2),
+                version=8,
+                dwells=(20, 100),
+                rx_mask=plan.rx_mask,
             )
             self.plan = dataclasses.replace(
                 self.plan, session=plan.session, generation=plan.generation, seed=plan.seed
@@ -773,7 +780,7 @@ def test_v8_archive_verifies_each_dwell_and_rejects_rehashed_wrong_receipt(tmp_p
                 skipped=0,
                 invalid=0,
                 cancelled=0,
-                iq_bytes=19_200_000,
+                iq_bytes=9_600_000 * rx_mask.bit_count(),
                 state=old.TerminalState.COMPLETED,
                 reason=2,
                 error=0,
@@ -789,15 +796,24 @@ def test_v8_archive_verifies_each_dwell_and_rejects_rehashed_wrong_receipt(tmp_p
         path,
         frequencies_hz=frequencies(2),
         dwell_ms=(20, 100),
+        rx_mask=rx_mask,
         owner_factory=Owner,
     )
     report = verify_position_scan(path)
     assert report["window_samples"] == [200_000, 1_000_000]
     assert report["complete_by_target"] == {0: 2, 1: 2}
-    assert report["iq_bytes"] == 19_200_000
+    assert report["rx_mask"] == rx_mask
+    assert report["iq_bytes"] == 9_600_000 * rx_mask.bit_count()
     with (path / "visits.bin").open("r+b") as stream:
-        stream.seek(4 + 236 + 8 + 1_600_000 + 4)
+        stream.seek(4 + 236 + 8 + 800_000 * rx_mask.bit_count() + 4)
         raw = bytearray(stream.read(236))
+        malformed = bytearray(raw)
+        struct.pack_into("<I", malformed, 184, 1 if rx_mask == 3 else 3)
+        stream.seek(-236, 1)
+        stream.write(old._finish(malformed))
+        stream.flush()
+        with pytest.raises(ValueError, match="visit geometry"):
+            verify_position_scan(path)
         malformed = bytearray(raw)
         struct.pack_into("<I", malformed, 120, int(old.VisitResult.SKIP_AGE))
         stream.seek(-236, 1)
@@ -868,6 +884,7 @@ def test_v8_cli_preserves_frequency_and_dwell_order(monkeypatch, tmp_path):
             "test",
             "--output",
             str(tmp_path),
+            "--rx1-only",
             "--if-hz",
             "1250000000",
             "--dwell-ms",
@@ -881,6 +898,7 @@ def test_v8_cli_preserves_frequency_and_dwell_order(monkeypatch, tmp_path):
     recorder.main()
     assert seen["frequencies_hz"] == (1_250_000_000, 1_500_000_000)
     assert seen["dwell_ms"] == [20, 100]
+    assert seen["rx_mask"] == 1
 
 
 @pytest.mark.parametrize("version,expected", [(6, 16), (7, 16), (8, 24)])
@@ -923,3 +941,79 @@ def test_v8_rejects_partial_kernel_buffer_allocation_and_restores():
             radio_factory=lambda *_: radio,
         )
     assert radio.read_kernel_buffers_count() == baseline and not radio.profiles
+
+
+def test_rx1_negotiation_lease_and_payload_geometry():
+    from pluto_plus.position_scan import DwellScanClient
+
+    directory = Path(__file__).parent / "data" / "ordered-scan-v8"
+    caps = (directory / "caps8rx1.bin").read_bytes()
+    plan = PositionSetup.unpack((directory / "setup8rx1.bin").read_bytes(), 8)
+    visit = PositionVisit.unpack((directory / "visit8rx1.bin").read_bytes(), 8)
+    assert plan.rx_mask == visit.rx_mask == 1
+    assert visit.iq_bytes == 4 * (visit.valid_end - visit.valid_start)
+    cap_sock, scan_sock = Socket(b"96\n" + caps), Socket(b"0\n")
+    sockets = iter((cap_sock, scan_sock))
+    client = DwellScanClient("fixture", connector=lambda *_: next(sockets))
+    assert client.capabilities(rx_mask=1).rx_mask == 1
+    assert cap_sock.sent == b"SCANCAPS8RX1 96\n"
+    client.start(plan)
+    assert scan_sock.sent.startswith(b"OPENM cf-ad9361-lpc 200000 00000003 2272\n" + plan.pack())
+    with pytest.raises(old.AdaptiveScanProtocolError):
+        dataclasses.replace(visit, iq_bytes=2 * visit.iq_bytes).pack()
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_rx1_rejects_legacy_dual_caps_before_radio_access(unsupported):
+    from pluto_plus.position_scan import DwellScanClient
+
+    legacy = (Path(__file__).parent / "data" / "ordered-scan-v8" / "caps8.bin").read_bytes()
+    sock = Socket(b"-38\n" if unsupported else b"96\n" + legacy)
+    with pytest.raises(AdaptiveScanTransportError):
+        PositionRadioOwner.start(
+            "ip:192.168.1.15",
+            "serial",
+            setup(version=8, dwells=20, rx_mask=1),
+            client_factory=lambda host: DwellScanClient(host, connector=lambda *_: sock),
+            radio_factory=lambda *_: pytest.fail("unexpected RF access"),
+        )
+    assert sock.sent == b"SCANCAPS8RX1 96\n"
+
+
+def test_rx1_default_plan_uses_v8_and_20ms(tmp_path):
+    def capture_setup(uri, serial, plan, **kwargs):
+        assert plan.protocol_version == 8 and plan.rx_mask == 1
+        assert [row.frequency_hz for row in plan.targets] == list(FREQUENCIES)
+        assert all(row.dwell_ms == 20 for row in plan.targets)
+        raise RuntimeError("observed setup")
+
+    with pytest.raises(RuntimeError, match="observed setup"):
+        record_position_scan(
+            "ip:192.168.1.15", "serial", tmp_path / "scan", rx_mask=1, owner_factory=capture_setup
+        )
+
+
+def test_rx1_prepares_single_receiver_and_restores_state(monkeypatch):
+    from pluto_plus import position_scan_radio
+    from pluto_plus.adaptive_scan_radio import restore_adaptive_scan_radio
+
+    radio = Radio("ip:192.168.1.15", "serial")
+    before = radio.read_receiver_settings_readback()
+    buffers = radio.read_kernel_buffers_count()
+
+    def factory(uri, serial, rx_mask):
+        assert (uri, serial, rx_mask) == (radio.identity.uri, radio.identity.serial, 1)
+        return radio
+
+    monkeypatch.setattr(position_scan_radio, "_default_factory", factory)
+    prepared = prepare_position_scan_radio(
+        radio.identity.uri,
+        "serial",
+        setup(version=8, frequencies=frequencies(2), dwells=20, rx_mask=1),
+    )
+    assert prepared.configured.channels == (0,)
+    assert prepared.configured.gain_db == (40.0,)
+    assert radio.read_kernel_buffers_count() == 24
+    restore_adaptive_scan_radio(prepared, radio_factory=lambda *_: radio)
+    assert radio.read_receiver_settings_readback() == before
+    assert radio.read_kernel_buffers_count() == buffers

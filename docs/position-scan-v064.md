@@ -114,3 +114,17 @@ The v8 recorder requests 24 blocks (38.4 MB dual RX), reads the configuration
 back and restores the prior count on close. This gives the device room to retain
 a long visit for Ethernet delivery while reserving the following visits.
 Omitting `--dwell-ms` retains v7 for explicit IFs and v6 for the station plan.
+
+
+### RX1-only capture
+
+Add `--rx1-only` to the recorder command for an image advertising
+`SCANCAPS8RX1`. In Python use `rx_mask=1`. This selects the first receiver
+for every IF in the plan. With no dwell argument, every visit requests 20 ms
+of valid IQ. The 10 MS/s rate, IF list and guard timing are the same as for
+the dual-receiver recorder. The host checks support before changing radio
+settings. A 20 ms visit returns 800,000 bytes of CI16, and a 100 ms visit returns
+4,000,000 bytes. Each sample is little-endian signed I followed by signed Q.
+The verifier reads the receiver mask from the archived setup and checks it
+against the plan and every visit. The default command continues to request
+both receivers.

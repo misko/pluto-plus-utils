@@ -65,6 +65,7 @@ def _record_position_scan(
     dwell_ms: int | Sequence[int] | None = None,
     duration: float = 60,
     gain_db: float = 40,
+    rx_mask: int = 3,
     before_start_hook: Callable[[Any], None] | None = None,
     on_visit: Callable[[Any, dict[str, Any]], None] | None = None,
     owner_factory: Callable[..., Any] = PositionRadioOwner.start,
@@ -77,16 +78,16 @@ def _record_position_scan(
     version = VERSION if frequencies_hz is None else VARIABLE_VERSION
     frequencies = FREQUENCIES if frequencies_hz is None else frequencies_hz
     dwells = None
-    if dwell_ms is not None:
+    if dwell_ms is not None or rx_mask == 1:
         version = DWELL_VERSION
-        dwells = expand_dwell_ms(dwell_ms, len(frequencies))
+        dwells = expand_dwell_ms(20 if dwell_ms is None else dwell_ms, len(frequencies))
     plan = {
         "schema": "spf.position-plan/v1",
         "frequencies_hz": frequencies,
         "target_labels": [f"ch{channel}-{axis}" for channel in range(1, 9) for axis in "XYZ"],
         "source_rate_hz": 10_000_000,
         "bandwidth_hz": 8_000_000,
-        "rx_mask": 3,
+        "rx_mask": rx_mask,
         "guard_samples": 200_000,
         "window_samples": 200_000,
         "rf_mapping_authority": "hypothesis",
@@ -112,6 +113,7 @@ def _record_position_scan(
         seed=secrets.randbits(32) or 1,
         frequencies_hz=frequencies,
         protocol_version=version,
+        rx_mask=rx_mask,
         dwell_ms=dwells,
         analysis_digest=hashlib.sha256(plan_bytes).digest(),
     )
@@ -230,13 +232,16 @@ def record_position_scan(
     output: Path,
     *,
     dwell_ms: int | Sequence[int] | None = None,
+    rx_mask: int = 3,
     after_close_hook: Callable[[], None] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Hold the same station lock through preparation, capture and restoration."""
     with acquire_radio_lock(serial):
         try:
-            return _record_position_scan(uri, serial, output, dwell_ms=dwell_ms, **kwargs)
+            return _record_position_scan(
+                uri, serial, output, dwell_ms=dwell_ms, rx_mask=rx_mask, **kwargs
+            )
         finally:
             if after_close_hook is not None:
                 try:
@@ -258,6 +263,11 @@ def main() -> None:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--duration", type=float, default=60)
     parser.add_argument("--gain-db", type=float, default=40)
+    parser.add_argument(
+        "--rx1-only",
+        action="store_true",
+        help="Use the RX1-only v8 capability. The default dwell is 20 ms per IF.",
+    )
     parser.add_argument(
         "--if-hz",
         action="append",
@@ -281,6 +291,7 @@ def main() -> None:
         args.output,
         duration=args.duration,
         gain_db=args.gain_db,
+        rx_mask=1 if args.rx1_only else 3,
         frequencies_hz=tuple(args.if_hz) if args.if_hz is not None else None,
         dwell_ms=args.dwell_ms,
     )

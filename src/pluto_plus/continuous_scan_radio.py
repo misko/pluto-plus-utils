@@ -73,6 +73,8 @@ class ContinuousRadioOwner:
         setup.validate()
         if not caps.rate_mask & RATES[setup.source_rate_hz]:
             raise ValueError("firmware does not advertise the requested continuous rate")
+        if caps.rx_mask & setup.rx_mask != setup.rx_mask:
+            raise ValueError("firmware does not advertise the requested continuous RX mask")
         preparation = prepare_adaptive_scan_radio(
             selected, serial, setup, manual_gain_db=gain_db, radio_factory=radio_factory
         )

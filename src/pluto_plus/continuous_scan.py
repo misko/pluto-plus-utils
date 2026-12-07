@@ -162,7 +162,8 @@ class ContinuousCapabilities(wire.ScanCapabilities):
 
     def validate(self) -> None:
         if (
-            dataclasses.replace(self, rate_mask=0x10) != ContinuousCapabilities()
+            dataclasses.replace(self, rate_mask=0x10, rx_mask=3) != ContinuousCapabilities()
+            or self.rx_mask not in (1, 3)
             or not self.rate_mask & 0x10
             or self.rate_mask & ~RATE_MASK
         ):
@@ -173,7 +174,8 @@ class ContinuousCapabilities(wire.ScanCapabilities):
     @classmethod
     def unpack(cls, raw: bytes | bytearray | memoryview) -> ContinuousCapabilities:
         packet = wire._check(raw, b"SPCP", wire.CAPS_BYTES, 0, versions=(VERSION,))
-        result = cls(rate_mask=struct.unpack_from("<I", packet, 16)[0])
+        rate_mask, rx_mask = struct.unpack_from("<II", packet, 16)
+        result = cls(rate_mask=rate_mask, rx_mask=rx_mask)
         if result.pack() != packet:
             raise wire.AdaptiveScanProtocolError("continuous capabilities are not canonical")
         return result
