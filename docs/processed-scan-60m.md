@@ -46,6 +46,12 @@ receipt = record_processed_scan("ip:192.168.1.15", "104000b29905000e170008000659
 result = verify_processed_scan(path)
 ~~~
 
+## Reading a field with its confidence mask
+
+For either ID, a mask bit of one means the named FPGA reader qualified that bit. Code 5 reports 15 bits and uses independent marker checks. FULLSAMP D24 reports 16 contiguous bits using its own phase reference. Keep the reader name, native sample timestamp and mask together. A complete shared-ID observation can contain two numerically different words. Compare bits 0–14 for agreement and retain bit 15 from the D24 row. If three complete XYZ fields are required from one frame, require all three masks to have all 64 bits set on that row.
+
+The engineering RAM build was exercised with all 32 channel/view pairs and a 48-target alternating-dwell plan. The cabled source produced incomplete XYZ frames on some channels and lower-edge candidates with good early pilots and insufficient full-pilot evidence. The per-visit receipt records coverage even when the reader abstains. [Firmware measurements](https://github.com/misko/plutosdr-fw/blob/codex/processed-60m/scripts/processed_scan/QUALIFICATION.md)
+
 ## Interrupted acquisition
 
 One device lease covers calibration, the single RUN and host restoration. A separate authenticated IDLE connection waits until the autonomous worker stops and fences delayed commands. Only then does the client restore the frontend and release the lease. On SIGINT or a lost RUN reply, the client automatically attempts this cleanup. It never retries RUN. A truncated or missing spool cannot verify as a completed run.
