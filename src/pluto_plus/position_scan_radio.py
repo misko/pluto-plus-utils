@@ -5,11 +5,11 @@ from __future__ import annotations
 import dataclasses
 import zlib
 from collections.abc import Callable, Iterator
+from typing import Protocol
 
 from .adaptive_scan_client import AdaptiveScanVisit
 from .adaptive_scan_radio import (
     ADAPTIVE_SCAN_KERNEL_BUFFERS,
-    AdaptiveScanRadio,
     AdaptiveScanRadioPreparation,
     AdaptiveScanRadioRestoration,
     RadioFactory,
@@ -37,7 +37,13 @@ from .position_scan import (
 DWELL_SCAN_KERNEL_BUFFERS = 24
 
 
-def _ordinary_v7_tune(radio: AdaptiveScanRadio, frequency_hz: int) -> int:
+class FastLockTuner(Protocol):
+    def read_center_frequency(self) -> float: ...
+    def write_center_frequency_bufferless(self, center_frequency_hz: float) -> None: ...
+    def read_active_rx_fastlock_profile(self) -> int | None: ...
+
+
+def _ordinary_v7_tune(radio: FastLockTuner, frequency_hz: int) -> int:
     radio.write_center_frequency_bufferless(frequency_hz)
     if radio.read_active_rx_fastlock_profile() is not None:
         # clk_set_rate can skip a cached rate while the synthesizer is in Fast Lock.
@@ -49,7 +55,7 @@ def _ordinary_v7_tune(radio: AdaptiveScanRadio, frequency_hz: int) -> int:
     return round(radio.read_center_frequency())
 
 
-def _calibrate_v7_lo(radio: AdaptiveScanRadio, nominal_hz: int) -> None:
+def _calibrate_v7_lo(radio: FastLockTuner, nominal_hz: int) -> None:
     # The 32-bit driver programs a half-rate clock. Odd inputs truncate to the
     # lower even frequency; decoding the fractional-N profile rounds down again.
     command_hz = nominal_hz + (nominal_hz & 1)
