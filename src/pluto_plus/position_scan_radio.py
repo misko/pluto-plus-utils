@@ -79,7 +79,7 @@ def prepare_position_scan_radio(
     setup.validate()
     selected = require_physical_lan_uri(uri)
     radio = (
-        _default_factory(selected, serial, 3)
+        _default_factory(selected, serial, setup.rx_mask)
         if radio_factory is None
         else radio_factory(selected, serial)
     )
@@ -249,8 +249,8 @@ class PositionRadioOwner:
                 DWELL_VERSION: DwellScanClient,
             }[setup.protocol_version]
         client = client_factory(selected.removeprefix("ip:"))
-        client.capabilities()
         setup.validate()
+        client.capabilities(rx_mask=setup.rx_mask)
         preparation = prepare_position_scan_radio(
             selected,
             serial,

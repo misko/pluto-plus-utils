@@ -56,6 +56,11 @@ def bank_layout(version: int) -> BankLayout:
     raise wire.AdaptiveScanProtocolError(f"unsupported banked scan version {version}")
 
 
+def _check_rx_mask(version: int, rx_mask: int) -> None:
+    if type(rx_mask) is not int or (rx_mask != 3 and (version != DWELL_VERSION or rx_mask != 1)):
+        raise wire.AdaptiveScanProtocolError("unsupported ordered scan RX mask")
+
+
 def _reheader(raw: bytes, version: int) -> bytes:
     result = bytearray(raw)
     struct.pack_into("<H", result, 4, version)
@@ -76,7 +81,9 @@ class PositionCapabilities(wire.ScanCapabilities):
     protocol_version: int = VERSION
 
     def validate(self) -> None:
+        _check_rx_mask(self.protocol_version, self.rx_mask)
         if self != PositionCapabilities(
+            rx_mask=self.rx_mask,
             maximum_targets=bank_layout(self.protocol_version).maximum,
             maximum_dwell_ms=MAX_DWELL_MS if self.protocol_version == DWELL_VERSION else 20,
             protocol_version=self.protocol_version,
@@ -89,7 +96,7 @@ class PositionCapabilities(wire.ScanCapabilities):
 
         packet = bytearray(ContinuousCapabilities(rate_mask=1 | 0x10).pack())
         struct.pack_into("<H", packet, 4, self.protocol_version)
-        struct.pack_into("<I", packet, 16, self.rate_mask)
+        struct.pack_into("<II", packet, 16, self.rate_mask, self.rx_mask)
         struct.pack_into("<I", packet, 28, self.maximum_targets)
         struct.pack_into("<I", packet, 40, self.maximum_dwell_ms)
         return wire._finish(packet)
@@ -100,6 +107,7 @@ class PositionCapabilities(wire.ScanCapabilities):
     ) -> PositionCapabilities:
         packet = wire._check(raw, b"SPCP", wire.CAPS_BYTES, 0, versions=(version,))
         result = cls(
+            rx_mask=struct.unpack_from("<I", packet, 20)[0],
             maximum_targets=bank_layout(version).maximum,
             protocol_version=version,
             maximum_dwell_ms=MAX_DWELL_MS if version == DWELL_VERSION else 20,
@@ -146,11 +154,11 @@ class PositionSetup(wire.ScanSetup):
     def validate(self) -> None:
         layout = bank_layout(self.protocol_version)
         n = len(self.targets)
+        _check_rx_mask(self.protocol_version, self.rx_mask)
         if (
             not layout.minimum <= n <= layout.maximum
             or self.source_rate_hz != 10_000_000
             or self.analog_bandwidth_hz != 8_000_000
-            or self.rx_mask != 3
             or self.transition_budget_ms != 20
             or self.duration_ms != 0
             or self.maximum_boost != 1
@@ -169,7 +177,7 @@ class PositionSetup(wire.ScanSetup):
             raise wire.AdaptiveScanProtocolError("setup dwell differs from maximum target dwell")
         if (
             self.protocol_version == DWELL_VERSION
-            and self.maximum_queue_bytes < self.dwell_ms * 80_000
+            and self.maximum_queue_bytes < self.dwell_ms * 10_000 * 4 * self.rx_mask.bit_count()
         ):
             raise wire.AdaptiveScanProtocolError("queue budget cannot hold the longest visit")
         if self.dwell_ms + self.transition_budget_ms > self.application_delay_ms:
@@ -283,11 +291,13 @@ def build_position_setup(
     analysis_digest: bytes,
     protocol_version: int | None = None,
     dwell_ms: int | Sequence[int] | None = None,
+    rx_mask: int = 3,
 ) -> PositionSetup:
     from .continuous_scan import _continuous_setup
 
     if protocol_version is None:
         protocol_version = DWELL_VERSION if dwell_ms is not None else VERSION
+    _check_rx_mask(protocol_version, rx_mask)
     count = len(frequencies_hz)
     layout = bank_layout(protocol_version)
     if not layout.minimum <= count <= layout.maximum:
@@ -298,6 +308,7 @@ def build_position_setup(
         seed=seed,
         frequencies_hz=frequencies_hz[:SLOTS],
         analysis_digest=analysis_digest,
+        rx_mask=rx_mask,
         source_rate_hz=10_000_000,
         analog_bandwidth_hz=8_000_000,
     )
@@ -341,6 +352,7 @@ class PositionVisit(wire.ScanVisit):
         from .continuous_scan import ContinuousVisit
 
         layout = bank_layout(self.protocol_version)
+        _check_rx_mask(self.protocol_version, self.rx_mask)
         if (
             not layout.minimum <= self.target_count <= layout.maximum
             or not 0 <= self.target < self.target_count
@@ -354,13 +366,12 @@ class PositionVisit(wire.ScanVisit):
             or not MIN_DWELL_MS
             <= self.requested_dwell_ms
             <= (MAX_DWELL_MS if self.protocol_version == DWELL_VERSION else MIN_DWELL_MS)
-            or self.iq_bytes != (self.valid_end - self.valid_start) * 8
+            or self.iq_bytes != (self.valid_end - self.valid_start) * 4 * self.rx_mask.bit_count()
             or not self.transition_before
             <= self.load_after
             <= self.recall_before
             <= self.transition_after
             <= self.valid_start
-            or self.rx_mask != 3
             or self.source_rate_hz != 10_000_000
             or self.analog_bandwidth_hz != 8_000_000
             or len(self.plan_digest) != 32
@@ -542,15 +553,21 @@ class PositionTerminal(wire.ScanTerminal):
 class PositionClient(AdaptiveScanClient):
     protocol_version = VERSION
 
-    def capabilities(self) -> PositionCapabilities:
+    def capabilities(self, *, rx_mask: int = 3) -> PositionCapabilities:
+        _check_rx_mask(self.protocol_version, rx_mask)
         connection = self._connection()
         try:
             command = f"SCANCAPS{self.protocol_version}"
+            if rx_mask == 1:
+                command += "RX1"
             connection.sendall(f"{command} 96\n".encode())
             size = _require_success(_integer(connection), command)
             if size != wire.CAPS_BYTES:
                 raise AdaptiveScanTransportError("ordered scan capability size changed")
-            return PositionCapabilities.unpack(_exact(connection, size), self.protocol_version)
+            caps = PositionCapabilities.unpack(_exact(connection, size), self.protocol_version)
+            if caps.rx_mask != rx_mask:
+                raise AdaptiveScanTransportError("radio did not confirm requested RX layout")
+            return caps
         finally:
             connection.close()
 
@@ -628,6 +645,8 @@ class PositionSession(AdaptiveScanSession):
         ):
             raise AdaptiveScanTransportError("ordered scan target order changed")
         target = self.setup.targets[record.target]
+        if record.rx_mask != self.setup.rx_mask:
+            raise AdaptiveScanTransportError("ordered scan visit RX mask differs from setup")
         if record.requested_dwell_ms != target.dwell_ms:
             raise AdaptiveScanTransportError(
                 "ordered scan visit dwell differs from selected target"

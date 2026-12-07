@@ -48,8 +48,13 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
     ]
     setup = checked(raw_setup, b"SPSQ", len(raw_setup), version)
     target_count, rx_mask = struct.unpack_from("<II", setup, 96)
-    if rx_mask != 3 or (version == 6 and target_count != 24) or not 1 <= target_count <= 48:
+    if (
+        rx_mask not in ((1, 3) if version == 8 else (3,))
+        or (version == 6 and target_count != 24)
+        or not 1 <= target_count <= 48
+    ):
         raise ValueError("setup target count or RX mask changed")
+    bytes_per_sample = 4 * rx_mask.bit_count()
     if any(setup[108:112]) or any(setup[144 + stride * target_count : -4]):
         raise ValueError("setup reserved bytes changed")
     plan_bytes = (path / "plan.json").read_bytes()
@@ -143,7 +148,7 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
             if len(count_raw) != 8:
                 raise ValueError("truncated IQ length")
             count = struct.unpack("<Q", count_raw)[0]
-            if count > max(dwells) * 80_000:
+            if count > max(dwells) * 10_000 * bytes_per_sample:
                 raise ValueError("unbounded IQ count")
             if size == 128:
                 if any(raw[120:124]):
@@ -178,14 +183,18 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
                 raise ValueError("visit identity/order changed")
             if digest != plan_digest or hz != targets[target][0]:
                 raise ValueError("visit plan or requested IF mislabeled")
-            if (bw, fs, rxmask) != (bandwidth, rate, 3):
+            if (bw, fs, rxmask) != (bandwidth, rate, rx_mask):
                 raise ValueError("visit geometry changed")
             if not before <= loaded <= recall <= after <= start <= end:
                 raise ValueError("transition counters regressed")
             samples = dwells[target] * 10_000
             if version == 8 and struct.unpack_from("<I", raw, 228)[0] != dwells[target]:
                 raise ValueError("receipt dwell differs from selected IF")
-            if end - start > samples or count != iq_bytes or count != (end - start) * 8:
+            if (
+                end - start > samples
+                or count != iq_bytes
+                or count != (end - start) * bytes_per_sample
+            ):
                 raise ValueError("IQ support or byte count changed")
             if version == 8 and result in (2, 3) and count:
                 raise ValueError("skipped visit contains IQ")
@@ -307,6 +316,8 @@ def verify_position_scan(path: Path, *, minimum_sweeps: int = 2) -> dict[str, An
             else {}
         ),
         "target_count": target_count,
+        "rx_mask": rx_mask,
+        "bytes_per_sample": bytes_per_sample,
         "verified": True,
         "physical_signature_verified": False,
         "visits": visits,

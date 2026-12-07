@@ -68,3 +68,18 @@ def test_old_firmware_rate_rejected_before_preparation(monkeypatch):
             dataclasses.replace(setup(), source_rate_hz=5_000_000),
             client_factory=lambda _: Client(),
         )
+
+
+def test_single_rx_caps_reject_dual_request_before_preparation():
+    from pluto_plus.continuous_scan import ContinuousCapabilities
+
+    caps = ContinuousCapabilities(rx_mask=1)
+    assert ContinuousCapabilities.unpack(caps.pack()) == caps
+    with pytest.raises(ValueError, match="RX mask"):
+        radio.ContinuousRadioOwner.start(
+            "ip:192.168.1.15",
+            "serial",
+            setup(),
+            client_factory=lambda _: SimpleNamespace(capabilities=lambda: caps),
+            radio_factory=lambda *_: pytest.fail("unexpected RF access"),
+        )
