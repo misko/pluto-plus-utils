@@ -2,6 +2,12 @@
 
 The PPU client requests a finite sequence of RF visits in physical 1R1T. The radio recalls calibrated Fast Lock images, observes a hardware-counter guard, arms the selected FPGA reader and bounds its output to the requested dwell. The host downloads one binary result spool after acquisition. It sends no commands per frame and records no IQ.
 
+## Inspect the active boot
+
+`pluto scan capabilities --uri ip:192.168.1.15 --serial 104000b29905000e17000800065934759d` returns JSON for the selected radio. It reads the physical RFIC mode when available, the ADC/DAC scan lanes, the current RX sample rates at the RFIC and FPGA, and the raw and processed scan capabilities. The 1R1T boot can scan raw IQ on RX1. The 2R2T boot supports paired raw IQ. The two v8 endpoints are queried independently because a dual receiver can also offer RX1-only capture. The autonomous 60 MS/s readers are listed with their supported channel numbers. A reader with an unknown channel map has a null entry.
+
+The current RX clock can differ from the rate required by a scanner. The report distinguishes the current clocks from the 10 MS/s v8 raw and 60 MS/s processed rates. Older firmware can return an unavailable capability with its iiOD errno. The query reads the radio without arming a detector, opening a buffer, changing gain or retuning.
+
 ## Run a scan
 
 Use an exact LAN URI and the expected physical serial. Each repeated target specifies a channel, reader and integer dwell in milliseconds. The current presets allow 1–48 ordered slots, 20–100 ms of valid dwell per slot and up to 256 total visits, including repeats. The 20 ms settling guard is separate. A repeated IF may use different dwell times. All visits use 60 MS/s RX1, 56 MHz RF bandwidth and decimation bypass. The default gain is 40 dB manual. Use `--gain-mode slow_attack` to select slow AGC.

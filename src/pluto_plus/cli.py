@@ -4240,6 +4240,21 @@ def artifact_list(ctx: typer.Context) -> None:
     _emit(_api(ctx).request("GET", "artifacts"))
 
 
+@scan_app.command("capabilities")
+def scan_capabilities_command(
+    uri: Annotated[str, typer.Option("--uri", help="Exact physical LAN libiio URI.")],
+    serial: Annotated[str, typer.Option("--serial", help="Expected radio serial.")],
+) -> None:
+    """Report the running topology, sample clocks, v8 raw scan and autonomous FPGA readers."""
+    from .scan_capabilities import scan_capabilities
+
+    try:
+        result = scan_capabilities(uri, serial)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _fail("scan_capabilities_failed", str(exc), 5)
+    _emit(result)
+
+
 @scan_app.command("processed")
 def scan_processed(
     uri: Annotated[str, typer.Option("--uri", help="Exact physical LAN libiio URI.")],
