@@ -1173,6 +1173,30 @@ STANDALONE_FLASH_PROFILES[_V065_TO_DUAL_ID] = replace(
 )
 
 
+_V071_SINGLE_ID = "unified-v071-from-v070-1r1t"
+_V071_VERSION = "v0.71-plutoplus-spf-unified"
+STANDALONE_FLASH_PROFILES[_V071_SINGLE_ID] = replace(
+    STANDALONE_FLASH_PROFILES[FEATURE_103_V1_RELEASE_RAM_POLICY.profile_id],
+    policy=FEATURE_103_V1_RELEASE_RAM_POLICY.model_copy(update={
+        "profile_id": _V071_SINGLE_ID,
+        "release_tag": _V071_VERSION,
+        "device_firmware": _V071_VERSION,
+        "asset_name": "plutoplus-spf-unified-v071-pluto.dfu",
+        "asset_sha256": "134dd28fb6036b4cc9058801a0fe55b28e45d46d660c1758285a22b0963c6db8",
+        "source_commit": "28c5e4765523d9db0e2e9eec251eb8a9c5033e8c",
+        "release_url": "https://github.com/misko/plutosdr-fw/releases/tag/" + _V071_VERSION,
+        "fit_body_sha256": "295d4fd3126107c057b448b4579101d778fcf8e7eafc3d39b042854c2f069007",
+        "fit_body_size": 14_025_917,
+        "hardware_qualified": True,
+        "published_at": datetime(2026, 12, 8, tzinfo=UTC),
+    }),
+    persistent_allowed=True,
+    source_iio_layout=SINGLE_RX_TX_CAPABLE_LAYOUT,
+    return_iio_layout=SINGLE_RX_TX_CAPABLE_LAYOUT,
+    allowed_before_firmwares=("v0.70-plutoplus-spf-unified",),
+)
+
+
 def _layout_tandem(profile: StandaloneFlashProfile, layout: StandaloneIioLayout) -> bool:
     return profile.tandem_agc if layout.tandem_agc is None else layout.tandem_agc
 

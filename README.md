@@ -1303,6 +1303,14 @@ path.
 
 ### Guarded persistent flash over LAN
 
+To upgrade a Rev.C Pluto+ from unified v0.70 to unified v0.71 in physical
+1R1T, use the published `plutoplus-spf-unified-v071-pluto.dfu` with
+`firmware flash-lan --profile unified-v071-from-v070-1r1t`. Check that
+`pluto-topology status` reports 1R1T for the current and next boot before
+using the plan and execute commands below. This profile verifies the 1R1T RX/TX
+layout on both sides of the reboot and requires metadata ABI 3 on return.
+Both FPGA configurations are in the unified FIT. [v0.71 firmware and checksums](https://github.com/misko/plutosdr-fw/releases/tag/v0.71-plutoplus-spf-unified)
+
 For a v0.65 Pluto+ running the physical 1R1T image, select
 `--profile wideband-v065-1r1t-to-2r2t` with `firmware flash-lan` to install
 the dual-receiver `plutoplus-spf-wideband-fixed-v065-pluto.dfu`. Both

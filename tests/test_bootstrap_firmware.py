@@ -2381,6 +2381,31 @@ def test_same_tag_cli_preview_serializes_source_fit_and_both_layouts(
     assert inspected["plan"]["return_iio_layout"] == bootstrap.PAIRED_RX_TX_CAPABLE_LAYOUT.layout_id
 
 
+def test_v071_lan_upgrade_pins_release_and_unified_single_receiver_layout(tmp_path, monkeypatch):
+    name = "unified-v071-from-v070-1r1t"
+    profile = bootstrap.STANDALONE_FLASH_PROFILES[name]
+    assert profile.allowed_before_firmwares == ("v0.70-plutoplus-spf-unified",)
+    assert profile.source_iio_layout is bootstrap.SINGLE_RX_TX_CAPABLE_LAYOUT
+    assert profile.return_iio_layout is bootstrap.SINGLE_RX_TX_CAPABLE_LAYOUT
+    assert profile.policy.device_firmware == "v0.71-plutoplus-spf-unified"
+    assert profile.persistent_allowed and profile.policy.hardware_qualified
+    assert profile.metadata_abi == 3
+    assert profile.policy.asset_sha256 == (
+        "134dd28fb6036b4cc9058801a0fe55b28e45d46d660c1758285a22b0963c6db8"
+    )
+    assert (profile.policy.fit_body_sha256, profile.policy.fit_body_size) == (
+        "295d4fd3126107c057b448b4579101d778fcf8e7eafc3d39b042854c2f069007", 14_025_917
+    )
+    image = tmp_path / profile.policy.asset_name
+    image.write_bytes(b"unqualified substitution")
+    monkeypatch.setattr(bootstrap, "_inspect_iio_context", lambda _: pytest.fail("opened radio"))
+    with pytest.raises(bootstrap.BootstrapFirmwareError, match="exact qualified DFU"):
+        bootstrap.prepare_lan_flash_plan(
+            image, serial="1040005e0b100007100010000bf33a5d4d", host="192.168.1.20",
+            mutation_profile_id=name,
+        )
+
+
 def test_published_same_tag_v065_profile_pins_distinct_source_and_destination():
     profile = bootstrap.STANDALONE_FLASH_PROFILES["wideband-v065-1r1t-to-2r2t"]
     assert profile.same_version_source_fit == bootstrap.SameVersionSourceFit(
